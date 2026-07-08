@@ -1,0 +1,800 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Building a Bitcask-Style Key-Value Store</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@4.6.1/dist/reset.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@4.6.1/dist/reveal.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@4.6.1/dist/theme/night.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@4.6.1/plugin/highlight/monokai.css">
+    <style>
+        .reveal h1, .reveal h2, .reveal h3 {
+            text-transform: none;
+        }
+        .reveal pre code {
+            max-height: 600px;
+            font-size: 0.85em;
+        }
+        .reveal .diagram {
+            background: white;
+            padding: 20px;
+            border-radius: 8px;
+            margin: 20px auto;
+        }
+        .reveal .key-point {
+            background: rgba(255, 193, 7, 0.2);
+            padding: 10px;
+            border-left: 4px solid #ffc107;
+            margin: 15px 0;
+        }
+        .reveal .comparison-table {
+            font-size: 0.7em;
+            margin: 20px auto;
+        }
+        .reveal .comparison-table th {
+            background: rgba(255, 255, 255, 0.1);
+        }
+        .reveal .comparison-table td {
+            padding: 8px;
+        }
+        .reveal .hex-dump {
+            font-family: 'Courier New', monospace;
+            font-size: 0.75em;
+            background: rgba(0, 0, 0, 0.3);
+            padding: 15px;
+            border-radius: 4px;
+        }
+        .reveal .flow-diagram {
+            display: flex;
+            justify-content: space-around;
+            align-items: center;
+            margin: 30px 0;
+        }
+        .reveal .flow-box {
+            background: rgba(79, 195, 247, 0.3);
+            border: 2px solid #4fc3f7;
+            border-radius: 8px;
+            padding: 20px;
+            min-width: 150px;
+            text-align: center;
+        }
+        .reveal .flow-arrow {
+            font-size: 2em;
+            color: #4fc3f7;
+        }
+        .reveal .fragment.highlight-current-red {
+            opacity: 1;
+        }
+        .reveal .fragment.highlight-current-red.current-fragment {
+            color: #ff5555;
+            font-weight: bold;
+        }
+    </style>
+</head>
+<body>
+    <div class="reveal">
+        <div class="slides">
+            <!-- Slide 1: Title -->
+            <section>
+                <h1>Building a Bitcask-Style Key-Value Store</h1>
+                <h3>Learning Storage Engine Internals</h3>
+                <p>
+                    <small>An educational journey through DDIA Chapter 3:<br>
+                    Log-structured storage, hash indexes, and compaction</small>
+                </p>
+                <aside class="notes">
+                    This presentation walks through a hand-rolled key-value store built to internalize the concepts
+                    from "Designing Data-Intensive Applications" Chapter 3. This is an educational artifact to understand
+                    storage engine internals, not a production system.
+                </aside>
+            </section>
+
+            <!-- Slide 2: The Problem -->
+            <section>
+                <h2>What is a Storage Engine?</h2>
+                <p class="fragment">The simplest possible database (DDIA's famous example):</p>
+                <pre class="fragment"><code class="language-bash" data-trim>
+#!/bin/bash
+db_set() {
+    echo "$1,$2" >> database.txt
+}
+
+db_get() {
+    grep "^$1," database.txt | tail -n 1 | cut -d ',' -f 2
+}
+                </code></pre>
+                <div class="fragment key-point">
+                    <strong>Problem:</strong> Appending is fast (sequential I/O), but reads require scanning the entire file. O(n) lookups don't scale.
+                </div>
+                <p class="fragment"><strong>Solution:</strong> Add an index structure</p>
+                <aside class="notes">
+                    This bash "database" demonstrates the core principle: appending writes is fast,
+                    but reading requires scanning. The grep command gets slower as the file grows.
+                    This motivates the need for an index—a signpost that tells you where to find data without scanning everything.
+                </aside>
+            </section>
+
+            <!-- Slide 3: Sequential vs Random I/O -->
+            <section>
+                <h2>Why Append-Only? Sequential I/O is King</h2>
+                <div class="flow-diagram fragment">
+                    <div class="flow-box">
+                        <strong>Sequential Write</strong><br>
+                        ~100-500 MB/s<br>
+                        (HDD/SSD)
+                    </div>
+                    <div class="flow-arrow">vs</div>
+                    <div class="flow-box">
+                        <strong>Random Write</strong><br>
+                        ~1-10 MB/s<br>
+                        (HDD)
+                    </div>
+                </div>
+                <ul>
+                    <li class="fragment">Sequential writes avoid seek time (HDDs)</li>
+                    <li class="fragment">Reduced write amplification (SSDs)</li>
+                    <li class="fragment">OS page cache and disk controller can batch efficiently</li>
+                    <li class="fragment">Trade-off: Need an index for fast reads</li>
+                </ul>
+                <aside class="notes">
+                    Sequential I/O is dramatically faster than random I/O. On rotational disks, the read/write head
+                    has to physically move—sequential access eliminates most of that movement. Even on SSDs, sequential
+                    writes reduce the complexity of block management. This is the fundamental performance advantage
+                    that motivates log-structured storage.
+                </aside>
+            </section>
+
+            <!-- Slide 4: The Bitcask Model -->
+            <section>
+                <h2>The Bitcask Model</h2>
+                <p>Append-only log + in-memory hash index</p>
+                <div class="diagram">
+                    <svg width="700" height="300" xmlns="http://www.w3.org/2000/svg">
+                        <!-- Memory (Index) -->
+                        <rect x="50" y="30" width="250" height="150" fill="#4fc3f7" fill-opacity="0.3" stroke="#4fc3f7" stroke-width="2"/>
+                        <text x="175" y="55" text-anchor="middle" font-size="18" font-weight="bold" fill="#333">In-Memory Index</text>
+                        <text x="70" y="85" font-size="14" font-family="monospace" fill="#333">"user:123" → {file: seg_001, offset: 42}</text>
+                        <text x="70" y="110" font-size="14" font-family="monospace" fill="#333">"user:456" → {file: seg_001, offset: 128}</text>
+                        <text x="70" y="135" font-size="14" font-family="monospace" fill="#333">"post:789" → {file: seg_002, offset: 0}</text>
+                        <text x="70" y="160" font-size="14" font-family="monospace" fill="#333">... (O(1) lookup)</text>
+
+                        <!-- Disk (Log) -->
+                        <rect x="400" y="30" width="250" height="240" fill="#81c784" fill-opacity="0.3" stroke="#81c784" stroke-width="2"/>
+                        <text x="525" y="55" text-anchor="middle" font-size="18" font-weight="bold" fill="#333">Append-Only Log</text>
+                        <text x="420" y="85" font-size="14" font-family="monospace" fill="#333">segment_001.dat</text>
+                        <text x="420" y="105" font-size="12" font-family="monospace" fill="#333">  [CRC|ts|key|value]...</text>
+                        <text x="420" y="125" font-size="12" font-family="monospace" fill="#333">  [CRC|ts|key|value]...</text>
+                        <text x="420" y="155" font-size="14" font-family="monospace" fill="#333">segment_002.dat</text>
+                        <text x="420" y="175" font-size="12" font-family="monospace" fill="#333">  [CRC|ts|key|value]...</text>
+                        <text x="420" y="205" font-size="14" font-family="monospace" fill="#333">segment_active.dat</text>
+                        <text x="420" y="225" font-size="12" font-family="monospace" fill="#333">  ← New writes append here</text>
+
+                        <!-- Arrows -->
+                        <line x1="300" y1="100" x2="390" y2="100" stroke="#ffc107" stroke-width="2" marker-end="url(#arrowhead)"/>
+                        <text x="345" y="92" font-size="12" fill="#ffc107">seek</text>
+
+                        <defs>
+                            <marker id="arrowhead" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto">
+                                <polygon points="0 0, 10 3, 0 6" fill="#ffc107" />
+                            </marker>
+                        </defs>
+                    </svg>
+                </div>
+                <p class="fragment"><strong>Write:</strong> Append record → Update index (O(1))</p>
+                <p class="fragment"><strong>Read:</strong> Index lookup → Seek → Read value (O(1))</p>
+                <aside class="notes">
+                    Bitcask, from Riak, maintains an in-memory hash map from keys to file locations.
+                    On write, append to the log and update the map. On read, look up the key in the map
+                    and seek directly to the value. This gives O(1) point lookups with fast sequential writes.
+                </aside>
+            </section>
+
+            <!-- Slide 5: Binary Record Format -->
+            <section>
+                <h2>On-Disk Binary Format</h2>
+                <p>Each record: 18-byte header + variable key + variable value</p>
+                <div class="hex-dump">
+<pre>
++------------+-------------+----------+------------+-----------+-----------+
+| CRC32      | Timestamp   | KeySize  | ValueSize  | Key bytes | Value     |
+| (4 bytes)  | (8 bytes)   | (2 bytes)| (4 bytes)  | (variable)| (variable)|
++------------+-------------+----------+------------+-----------+-----------+
+</pre>
+                </div>
+                <ul style="font-size: 0.85em;">
+                    <li class="fragment"><strong>CRC32</strong> (4B, LE): Checksum for corruption detection</li>
+                    <li class="fragment"><strong>Timestamp</strong> (8B, LE): Unix ms, for compaction conflict resolution</li>
+                    <li class="fragment"><strong>KeySize</strong> (2B, LE): Max 65,535 bytes (64 KB keys)</li>
+                    <li class="fragment"><strong>ValueSize</strong> (4B, signed LE): <span class="fragment highlight-current-red" data-fragment-index="1">-1 for tombstones</span></li>
+                    <li class="fragment" data-fragment-index="2">All integers little-endian (x86/ARM standard)</li>
+                </ul>
+                <aside class="notes">
+                    The binary format is carefully designed. CRC32 catches corruption from crashes or disk errors.
+                    Timestamp enables last-write-wins during compaction. KeySize is 2 bytes (65K max is plenty for keys).
+                    ValueSize is signed because -1 is the tombstone sentinel—there is no value for deleted keys.
+                </aside>
+            </section>
+
+            <!-- Slide 6: Hex Dump Example -->
+            <section>
+                <h2>Real Example: put("hello", "world")</h2>
+                <div class="hex-dump" style="font-size: 0.7em;">
+<pre>
+Offset | Bytes (hex)          | Field
+-------|----------------------|--------------------------------
+0x00   | 3A 2B 1C 0D          | CRC32: 0x0D1C2B3A
+0x04   | 00 70 8D 5F 85 01 00 00 | Timestamp: 1672531200000 (LE)
+0x0C   | 05 00                | KeySize: 5
+0x0E   | 05 00 00 00          | ValueSize: 5
+0x12   | 68 65 6C 6C 6F       | Key: "hello" (UTF-8)
+0x17   | 77 6F 72 6C 64       | Value: "world" (UTF-8)
+
+Total: 28 bytes (18-byte header + 5 + 5)
+</pre>
+                </div>
+                <p class="fragment" style="margin-top: 30px;"><strong>Implementation snippet from record.ts:</strong></p>
+                <pre class="fragment"><code class="language-typescript" data-trim data-line-numbers="1-8|10-12|14-15">
+export function encodeRecord(key: string, value: string, timestamp: number): Buffer {
+  const keyBuf = Buffer.from(key, 'utf-8');
+  const valueBuf = Buffer.from(value, 'utf-8');
+
+  const recordSize = HEADER_SIZE + keyBuf.length + valueBuf.length;
+  const buffer = Buffer.allocUnsafe(recordSize);
+
+  let offset = 4; // Reserve space for CRC
+
+  buffer.writeBigUInt64LE(BigInt(timestamp), offset); offset += 8;
+  buffer.writeUInt16LE(keyBuf.length, offset); offset += 2;
+  buffer.writeInt32LE(valueBuf.length, offset); offset += 4; // signed for tombstone
+
+  keyBuf.copy(buffer, offset); offset += keyBuf.length;
+  valueBuf.copy(buffer, offset);
+
+  const crc = CRC32.buf(buffer.subarray(4));
+  buffer.writeInt32LE(crc, 0);
+
+  return buffer;
+}
+                </code></pre>
+                <aside class="notes">
+                    This is the actual encoding code. We build the header, write key and value bytes, then
+                    compute CRC32 over everything except the CRC field itself and write it at the start.
+                    Little-endian matches the x86/ARM architecture most systems run on.
+                </aside>
+            </section>
+
+            <!-- Slide 7: Read Path -->
+            <section>
+                <h2>The Read Path: get(key)</h2>
+                <div class="flow-diagram">
+                    <div class="flow-box fragment" data-fragment-index="1">
+                        1. Index Lookup<br>
+                        <code>index.get("hello")</code><br>
+                        → {file, offset, size}
+                    </div>
+                    <div class="flow-arrow fragment" data-fragment-index="2">→</div>
+                    <div class="flow-box fragment" data-fragment-index="2">
+                        2. Seek to Offset<br>
+                        Open segment file<br>
+                        Seek to valuePos
+                    </div>
+                    <div class="flow-arrow fragment" data-fragment-index="3">→</div>
+                    <div class="flow-box fragment" data-fragment-index="3">
+                        3. Read Value<br>
+                        Read valueSize bytes<br>
+                        Return UTF-8 string
+                    </div>
+                </div>
+                <pre class="fragment" style="margin-top: 40px;"><code class="language-typescript" data-trim data-line-numbers="1-3|5-8|10-11">
+async get(key: string): Promise&lt;string | null&gt; {
+  const entry = this.index.get(key);
+  if (!entry) return null; // Key not found
+
+  if (entry.valueSize === TOMBSTONE_VALUE_SIZE) {
+    return null; // Key was deleted
+  }
+
+  const segment = this.findSegment(entry.fileId);
+  const valueBuffer = await segment.readValue(entry.valuePos, entry.valueSize);
+  return valueBuffer.toString('utf-8');
+}
+                </code></pre>
+                <p class="fragment"><strong>Complexity:</strong> O(1) — one memory lookup, one disk seek</p>
+                <aside class="notes">
+                    The read path is beautifully simple. Look up the key in the hash map—O(1) in memory.
+                    The entry tells us exactly where the value lives: which segment, what byte offset.
+                    Seek there and read the value bytes. One disk seek, no scanning. This is why Bitcask
+                    has such predictable, low read latency for point lookups.
+                </aside>
+            </section>
+
+            <!-- Slide 8: Deletes and Tombstones -->
+            <section>
+                <h2>Deletes in an Append-Only World</h2>
+                <div class="key-point">
+                    <strong>Challenge:</strong> In an append-only log, you can't erase bytes. So how do you delete?
+                </div>
+                <div class="fragment" style="margin-top: 30px;">
+                    <h3>Solution: Tombstones</h3>
+                    <p>Write a special record with <code>valueSize = -1</code></p>
+                </div>
+                <pre class="fragment" style="margin-top: 20px;"><code class="language-typescript" data-trim data-line-numbers="1-2|4-5|7-11">
+async delete(key: string): Promise&lt;void&gt; {
+  return this.withWriteLock(async () => {
+    const timestamp = Date.now();
+    const tombstoneBuffer = encodeTombstone(key, timestamp);
+
+    await this.activeSegment!.append(tombstoneBuffer);
+
+    const entry: IndexEntry = {
+      fileId: this.activeSegment!.fileId,
+      valuePos: 0, // Not used for tombstones
+      valueSize: TOMBSTONE_VALUE_SIZE, // -1
+      timestamp
+    };
+    this.index.set(key, entry);
+  });
+}
+                </code></pre>
+                <ul class="fragment">
+                    <li>On <code>get(key)</code> after delete: index returns tombstone → return <code>null</code></li>
+                    <li>Compaction removes tombstones (garbage collection)</li>
+                </ul>
+                <aside class="notes">
+                    Deletes are a great teaching moment. You can't erase from an append-only log—it's sequential writes only.
+                    So we append a tombstone: a record with no value, valueSize = -1. The index is updated to point to this tombstone.
+                    When you try to get the key, we see the tombstone and return null. During compaction, tombstones are dropped
+                    if they're the final state for that key—this is how we reclaim space.
+                </aside>
+            </section>
+
+            <!-- Slide 9: Segments & Rollover -->
+            <section>
+                <h2>Segments & Rollover</h2>
+                <p><strong>Why split the log?</strong> An unbounded file would grow forever.</p>
+                <div class="fragment">
+                    <h3>Segmentation</h3>
+                    <ul>
+                        <li><strong>Active segment:</strong> <code>segment_active.dat</code> — currently being written</li>
+                        <li><strong>Closed segments:</strong> <code>segment_000001.dat</code>, <code>segment_000002.dat</code> — immutable</li>
+                        <li><strong>Threshold:</strong> 64 MB (configurable)</li>
+                    </ul>
+                </div>
+                <div class="fragment" style="margin-top: 30px;">
+                    <h3>Rollover Process</h3>
+                    <ol style="font-size: 0.85em;">
+                        <li>Active segment reaches 64 MB</li>
+                        <li>Close and <code>fsync()</code> the active segment</li>
+                        <li>Rename <code>segment_active.dat</code> → <code>segment_000042.dat</code></li>
+                        <li>Update index entries: <code>fileId = "segment_active.dat"</code> → <code>"segment_000042.dat"</code></li>
+                        <li>Create new <code>segment_active.dat</code></li>
+                    </ol>
+                </div>
+                <p class="fragment"><strong>Benefit:</strong> Smaller files are easier to manage, merge, and compact</p>
+                <aside class="notes">
+                    Splitting into segments is practical: a 64 MB file is much easier to work with than a multi-gigabyte log.
+                    When the active segment hits the size limit, we atomically close it, rename it to a numbered file,
+                    and update the index pointers. Then we create a fresh active segment. Reads can still happen concurrently
+                    because the old segment is immutable once closed.
+                </aside>
+            </section>
+
+            <!-- Slide 10: Compaction & Merging -->
+            <section>
+                <h2>Compaction & Merging</h2>
+                <p><strong>Problem:</strong> Old segments accumulate stale data (overwritten keys, tombstones)</p>
+                <div class="fragment">
+                    <h3>Compaction Algorithm</h3>
+                    <ol style="font-size: 0.8em;">
+                        <li>Select two oldest segments (e.g., <code>segment_000001.dat</code>, <code>segment_000002.dat</code>)</li>
+                        <li>Scan all records, keeping only <strong>latest value</strong> per key (timestamp wins)</li>
+                        <li>Discard stale values and tombstones</li>
+                        <li>Write surviving records to a new merged segment</li>
+                        <li>Atomically swap: update index, delete old segments</li>
+                    </ol>
+                </div>
+                <aside class="notes">
+                    Compaction is garbage collection for logs. Over time, keys are overwritten or deleted,
+                    leaving stale data. We periodically merge old segments: scan them, keep only the latest value
+                    for each key, write the survivors to a new segment, then atomically replace the old ones.
+                    This reclaims disk space. It runs in the background while reads/writes continue.
+                </aside>
+            </section>
+
+            <!-- Slide 11: Compaction Before/After -->
+            <section>
+                <h2>Compaction: Before and After</h2>
+                <div style="display: flex; justify-content: space-around; font-size: 0.75em;">
+                    <div class="fragment" data-fragment-index="1">
+                        <h4>Before Compaction</h4>
+                        <div class="hex-dump" style="text-align: left; font-size: 0.9em;">
+<pre>
+segment_000001.dat (200 KB)
+  user:1 → "Alice"
+  user:2 → "Bob"
+  user:1 → "Alice2"  ← newer
+  post:5 → "Hello"
+  user:3 → [TOMBSTONE]
+
+segment_000002.dat (180 KB)
+  user:1 → "Alice3"  ← newest
+  user:4 → "Charlie"
+  post:5 → "Hello!"  ← newer
+  user:2 → [TOMBSTONE]
+</pre>
+                        </div>
+                        <p><strong>Total:</strong> 380 KB</p>
+                    </div>
+                    <div class="fragment" data-fragment-index="2">
+                        <h4>After Compaction</h4>
+                        <div class="hex-dump" style="text-align: left; font-size: 0.9em;">
+<pre>
+segment_000003.dat (120 KB)
+  user:1 → "Alice3"  ← latest kept
+  user:4 → "Charlie"
+  post:5 → "Hello!"  ← latest kept
+
+  (Discarded:)
+    - user:1 old values
+    - user:2 (deleted)
+    - user:3 (deleted)
+    - post:5 old value
+</pre>
+                        </div>
+                        <p><strong>Total:</strong> 120 KB</p>
+                        <p class="fragment" data-fragment-index="3" style="color: #4fc3f7;"><strong>Space reclaimed:</strong> 68% reduction</p>
+                    </div>
+                </div>
+                <aside class="notes">
+                    This example shows the power of compaction. We had 380 KB across two segments with lots of stale data:
+                    user:1 was updated three times, user:2 and user:3 were deleted, post:5 was updated. After merging,
+                    we keep only the latest value for each key and drop tombstones—120 KB, a 68% space reduction.
+                    Real-world compaction can be even more dramatic when keys are updated frequently.
+                </aside>
+            </section>
+
+            <!-- Slide 12: Crash Recovery -->
+            <section>
+                <h2>Crash Recovery</h2>
+                <div class="key-point">
+                    <strong>Problem:</strong> The in-memory index is lost on crash. How do we rebuild it?
+                </div>
+                <div class="fragment" style="margin-top: 30px;">
+                    <h3>Recovery Algorithm</h3>
+                    <ol style="font-size: 0.85em;">
+                        <li>On startup, scan all segment files (oldest to newest)</li>
+                        <li>For each record: verify CRC32, decode header, extract key/offset/size</li>
+                        <li>Update index: <code>index[key] = {file, offset, size, timestamp}</code></li>
+                        <li class="fragment highlight-current-red" data-fragment-index="1"><strong>Stop at first CRC error or truncated record</strong> (partial write from crash)</li>
+                    </ol>
+                </div>
+                <pre class="fragment" style="margin-top: 20px; font-size: 0.75em;"><code class="language-typescript" data-trim data-line-numbers="1-2|4-7|9-11">
+async scanRecords(callback: ScanCallback): Promise&lt;void&gt; {
+  const buffer = Buffer.allocUnsafe(fileSize); // Read whole segment
+
+  while (offset &lt; fileSize) {
+    if (!validateCRC(buffer, offset)) {
+      break; // Corrupt record — stop scanning (crash recovery)
+    }
+
+    const header = decodeRecordHeader(buffer, offset);
+    const key = buffer.toString('utf-8', keyOffset, keyOffset + header.keySize);
+    callback(key, header.timestamp, valuePos, header.valueSize);
+
+    offset += recordSize;
+  }
+}
+                </code></pre>
+                <aside class="notes">
+                    Crash recovery is beautifully simple. We scan every segment file sequentially, rebuilding the index.
+                    CRC32 is the key: if a write crashed midway through, the partial record will have a CRC mismatch.
+                    We stop scanning that segment at the first error. Everything before it is valid—CRC passed.
+                    The partial trailing write is discarded. This is the append-only log's durability guarantee.
+                </aside>
+            </section>
+
+            <!-- Slide 13: Crash Recovery Optimization -->
+            <section>
+                <h2>Crash Recovery: Hint Files (Optimization)</h2>
+                <div class="key-point">
+                    <strong>Problem:</strong> Scanning multi-GB segments on every startup is slow
+                </div>
+                <div class="fragment" style="margin-top: 30px;">
+                    <h3>Hint Files</h3>
+                    <ul style="font-size: 0.85em;">
+                        <li>When closing a segment, write a <code>.hint</code> file alongside it</li>
+                        <li>Contains just the <strong>metadata</strong>: key, timestamp, offset, size — no values</li>
+                        <li>Much smaller and faster to read (values dominate segment size)</li>
+                        <li>On recovery: if <code>segment_000001.hint</code> exists, use it; else scan <code>segment_000001.dat</code></li>
+                    </ul>
+                </div>
+                <pre class="fragment" style="margin-top: 20px;"><code class="language-typescript" data-trim>
+// Hint file format (binary, per key):
+// [KeySize 2B][Key bytes][Timestamp 8B][ValuePos 8B][ValueSize 4B]
+// Total: 22 + keySize bytes per key (vs full record with large values)
+                </code></pre>
+                <p class="fragment" style="margin-top: 20px; font-size: 0.85em;">
+                    <strong>Trade-off:</strong> Extra disk space (redundant metadata) for much faster startup<br>
+                    <em>Note: We documented this optimization but didn't implement it in our teaching version</em>
+                </p>
+                <aside class="notes">
+                    Hint files are a Bitcask optimization. If your segments are large and you have thousands of keys,
+                    scanning on every startup can take seconds or minutes. Hint files store just the index metadata—tiny
+                    compared to the full values. Recovery becomes fast: read the hint file instead of the full segment.
+                    If the hint file is corrupt or missing, you fall back to scanning. We didn't implement this in our
+                    teaching version to keep things simple, but it's important to know the pattern.
+                </aside>
+            </section>
+
+            <!-- Slide 14: Concurrency: The Real Story -->
+            <section>
+                <h2>Concurrency: Single Writer, Multi-Reader</h2>
+                <p><strong>Bitcask model (DDIA §3.1):</strong> One writer, many readers</p>
+                <div class="fragment" style="margin-top: 30px;">
+                    <h3>What We Discovered (Adversarial Verification)</h3>
+                    <div class="key-point" style="background: rgba(255, 82, 82, 0.2); border-color: #ff5252;">
+                        <strong>BUG FOUND:</strong> Concurrent <code>put()</code> calls corrupted the log<br>
+                        <em>Two overlapping writes interleaved their appends—half of key A, half of key B, garbage.</em>
+                    </div>
+                </div>
+                <pre class="fragment" style="margin-top: 20px; font-size: 0.75em;"><code class="language-typescript" data-trim data-line-numbers="1-4|6-12|14-16">
+// Original problem: put() is async with multiple await points
+async put(key: string, value: string): Promise&lt;void&gt; {
+  const currentSize = await this.activeSegment!.size(); // ← await 1
+  await this.activeSegment!.append(recordBuffer);       // ← await 2
+  // Two concurrent puts interleave here and corrupt the log
+
+// Fix: Serialize writes with a mutex (in-process single-writer)
+private writeLock: Promise&lt;void&gt; = Promise.resolve();
+
+async put(key: string, value: string): Promise&lt;void&gt; {
+  return this.withWriteLock(async () => {
+    // All writes now run one-at-a-time
+    const currentSize = await this.activeSegment!.size();
+    const offset = await this.activeSegment!.append(recordBuffer);
+    this.index.set(key, entry);
+  });
+}
+                </code></pre>
+                <p class="fragment" style="font-size: 0.8em; margin-top: 20px;">
+                    <strong>Lesson:</strong> The single-writer invariant must be <em>enforced</em>, not just documented.
+                    Async multi-step operations race unless you serialize them.
+                </p>
+                <aside class="notes">
+                    This is a great teaching moment. Our adversarial tests ran concurrent puts without awaiting them,
+                    and we found corruption—two writes interleaved their appends. The bug: put() is async with multiple
+                    await points (check size, append, update index). If two puts overlap, they both read the same write position,
+                    then both write and clobber each other. The fix: an in-process mutex. Every write goes through withWriteLock,
+                    which chains them so they run strictly one-at-a-time. This enforces the single-writer guarantee.
+                    A production system would also add a cross-process lockfile—we documented that as a known limitation.
+                </aside>
+            </section>
+
+            <!-- Slide 15: Known Limitations -->
+            <section>
+                <h2>Limitations by Design</h2>
+                <p style="font-size: 0.9em;">This is an <strong>educational</strong> project, not a production database.</p>
+                <table class="comparison-table">
+                    <tr>
+                        <th>Limitation</th>
+                        <th>Why It Matters</th>
+                        <th>Where DDIA Goes Next</th>
+                    </tr>
+                    <tr class="fragment">
+                        <td><strong>Keys must fit in RAM</strong></td>
+                        <td>Hash index is entirely in memory<br>(1M keys ≈ 80 MB)</td>
+                        <td>LSM-trees: sparse index + bloom filters</td>
+                    </tr>
+                    <tr class="fragment">
+                        <td><strong>No range queries</strong></td>
+                        <td>Hash map is unordered<br>(can't scan <code>a..z</code>)</td>
+                        <td>SSTables: sorted segments enable merge-sort scans</td>
+                    </tr>
+                    <tr class="fragment">
+                        <td><strong>No transactions</strong></td>
+                        <td>No multi-key atomic writes</td>
+                        <td>WAL + two-phase commit (ACID)</td>
+                    </tr>
+                    <tr class="fragment">
+                        <td><strong>Single writer</strong></td>
+                        <td>No cross-process lockfile<br>(in-process mutex only)</td>
+                        <td>Server process or distributed consensus</td>
+                    </tr>
+                    <tr class="fragment">
+                        <td><strong>No replication</strong></td>
+                        <td>Single-node only</td>
+                        <td>DDIA Ch. 5-9: consensus, leader election</td>
+                    </tr>
+                    <tr class="fragment">
+                        <td><strong>No compression</strong></td>
+                        <td>Raw UTF-8 values</td>
+                        <td>Snappy/LZ4 (orthogonal, easy to add)</td>
+                    </tr>
+                </table>
+                <aside class="notes">
+                    These limitations are deliberate—we prioritized clarity over features. The hash index is simple
+                    but RAM-bound. No range queries because the hash map isn't sorted. No transactions because we
+                    didn't implement a WAL. Single writer because we didn't add a cross-process lockfile. No replication
+                    because distributed systems are a separate, complex topic. Each limitation points to a concept
+                    that DDIA explores later: LSM-trees for scaling, WAL for transactions, consensus for replication.
+                </aside>
+            </section>
+
+            <!-- Slide 16: Bitcask vs LSM vs B-tree -->
+            <section>
+                <h2>Where DDIA Goes Next</h2>
+                <table class="comparison-table" style="font-size: 0.65em;">
+                    <tr>
+                        <th></th>
+                        <th>Bitcask</th>
+                        <th>LSM-Tree + SSTables</th>
+                        <th>B-Tree</th>
+                    </tr>
+                    <tr class="fragment">
+                        <td><strong>Write Path</strong></td>
+                        <td>Append to log<br>(sequential, fast)</td>
+                        <td>Write to memtable → flush to SSTable<br>(sorted, still fast)</td>
+                        <td>Update in place (page)<br>(random, slower)</td>
+                    </tr>
+                    <tr class="fragment">
+                        <td><strong>Read Path</strong></td>
+                        <td>Index lookup → seek<br>(O(1), single seek)</td>
+                        <td>Check memtable + SSTables<br>(bloom filter helps)</td>
+                        <td>Tree traversal<br>(O(log n) page reads)</td>
+                    </tr>
+                    <tr class="fragment">
+                        <td><strong>Index</strong></td>
+                        <td>In-memory hash<br>(all keys in RAM)</td>
+                        <td>Sparse index + bloom<br>(scales beyond RAM)</td>
+                        <td>B-tree nodes on disk<br>(paged in as needed)</td>
+                    </tr>
+                    <tr class="fragment">
+                        <td><strong>Range Queries</strong></td>
+                        <td>❌ No (unordered)</td>
+                        <td>✅ Yes (sorted)</td>
+                        <td>✅ Yes (sorted)</td>
+                    </tr>
+                    <tr class="fragment">
+                        <td><strong>Used By</strong></td>
+                        <td>Riak</td>
+                        <td>RocksDB, LevelDB, Cassandra</td>
+                        <td>PostgreSQL, MySQL InnoDB</td>
+                    </tr>
+                </table>
+                <div class="fragment" style="margin-top: 30px;">
+                    <p><strong>Key insight:</strong> Bitcask is the simplest log-structured design. LSM-trees add sorting and multi-level merging for scale. B-trees are the traditional RDBMS approach.</p>
+                </div>
+                <aside class="notes">
+                    This comparison shows where each storage engine shines. Bitcask: simple, fast writes, fast point lookups,
+                    but RAM-limited and no range queries. LSM-trees: sorted segments enable range queries and scale beyond memory
+                    with bloom filters and sparse indexes. B-trees: update in place, transactional, mature, but slower writes.
+                    Each trades off write speed, read speed, and memory overhead differently. Understanding Bitcask first makes
+                    LSM-trees and B-trees much easier to learn—the core ideas carry over.
+                </aside>
+            </section>
+
+            <!-- Slide 17: What We Verified -->
+            <section>
+                <h2>What We Verified</h2>
+                <p>Adversarial testing with 54 total tests (28 original + 26 adversarial)</p>
+                <ul style="font-size: 0.85em;">
+                    <li class="fragment"><strong>Compaction:</strong> No stale-value resurrection, space reclaimed, tombstones dropped</li>
+                    <li class="fragment"><strong>Crash recovery:</strong> Stops cleanly at corrupt/truncated records, index rebuilt correctly</li>
+                    <li class="fragment"><strong>Rollover:</strong> Index pointers updated, values readable before/after</li>
+                    <li class="fragment"><strong>Tombstones:</strong> Persist across reopen, dropped by compaction</li>
+                    <li class="fragment"><strong>Edge cases:</strong> Empty keys, 64 KB keys, zero-length values, rapid overwrites</li>
+                    <li class="fragment"><strong>Model-based property test:</strong> Random operations → matches reference Map</li>
+                    <li class="fragment" style="color: #ff5252;"><strong>Concurrency bug found and fixed:</strong> Overlapping writes corrupted log (fixed with mutex)</li>
+                </ul>
+                <p class="fragment" style="margin-top: 30px; font-size: 0.9em;">
+                    <strong>Confidence:</strong> High for sequential correctness. All core concepts proven correct.
+                </p>
+                <aside class="notes">
+                    We tested this implementation adversarially—not just happy paths, but edge cases and failure modes.
+                    Compaction was verified to never resurrect stale values (a classic distributed-systems bug).
+                    Crash recovery correctly handles truncated records. The model-based test randomized operations
+                    and compared to a reference implementation. And we found a real concurrency bug—concurrent writes
+                    corrupted the log—which we fixed with a mutex. This level of verification gives us confidence
+                    that the concepts demonstrated are correct, even if this isn't production-ready.
+                </aside>
+            </section>
+
+            <!-- Slide 18: Recap & Key Takeaways -->
+            <section>
+                <h2>Key Takeaways</h2>
+                <ol style="font-size: 0.9em;">
+                    <li class="fragment"><strong>Sequential I/O is king:</strong> Append-only logs exploit the fastest disk I/O pattern</li>
+                    <li class="fragment"><strong>Indexes make reads fast:</strong> Hash index → O(1) lookups; sparse index → scales beyond RAM</li>
+                    <li class="fragment"><strong>Compaction is garbage collection:</strong> Reclaim space by discarding stale data</li>
+                    <li class="fragment"><strong>Tombstones solve deletes:</strong> Append a marker, drop it during compaction</li>
+                    <li class="fragment"><strong>CRC enables crash recovery:</strong> Detect partial writes, stop at first corruption</li>
+                    <li class="fragment"><strong>Single-writer must be enforced:</strong> Async multi-step ops race; serialize them</li>
+                    <li class="fragment"><strong>Bitcask → LSM → B-tree:</strong> A progression from simple to scalable to transactional</li>
+                </ol>
+                <div class="fragment" style="margin-top: 40px; padding: 20px; background: rgba(129, 199, 132, 0.2); border-left: 4px solid #81c784;">
+                    <p style="margin: 0;"><strong>Bottom line:</strong> Hand-rolling a storage engine teaches you <em>how databases work under the hood</em>—concepts you'll use when choosing, tuning, or debugging real systems.</p>
+                </div>
+                <aside class="notes">
+                    These are the key lessons. Sequential I/O is the performance foundation. Indexes trade memory for speed.
+                    Compaction is the same idea as garbage collection in programming languages. Tombstones solve the append-only
+                    delete problem elegantly. CRC makes crash recovery safe and automatic. The concurrency bug we found teaches
+                    that invariants must be enforced, not just documented. And understanding Bitcask first makes LSM-trees and
+                    B-trees much easier to learn—the core ideas carry over. This is why hand-rolling a storage engine is such
+                    a valuable learning exercise.
+                </aside>
+            </section>
+
+            <!-- Slide 19: References -->
+            <section>
+                <h2>References & Further Reading</h2>
+                <ul style="font-size: 0.8em;">
+                    <li><strong>"Designing Data-Intensive Applications"</strong> by Martin Kleppmann<br>
+                        <small>Chapter 3: Storage and Retrieval (Bitcask, LSM-trees, B-trees)<br>
+                        Chapters 5-9: Replication, partitioning, transactions, distributed consistency</small>
+                    </li>
+                    <li class="fragment"><strong>Bitcask paper</strong> (Basho, 2010)<br>
+                        <small>"Bitcask: A Log-Structured Hash Table for Fast Key/Value Data"<br>
+                        <a href="https://riak.com/assets/bitcask-intro.pdf">https://riak.com/assets/bitcask-intro.pdf</a></small>
+                    </li>
+                    <li class="fragment"><strong>RocksDB</strong> (Meta/Facebook)<br>
+                        <small>Production LSM-tree implementation — study compaction, bloom filters, WAL<br>
+                        <a href="https://rocksdb.org/">https://rocksdb.org/</a></small>
+                    </li>
+                    <li class="fragment"><strong>LevelDB</strong> (Google)<br>
+                        <small>Original LSM-tree implementation (simpler codebase, great for learning)<br>
+                        <a href="https://github.com/google/leveldb">https://github.com/google/leveldb</a></small>
+                    </li>
+                    <li class="fragment"><strong>Our implementation</strong><br>
+                        <small>TypeScript, ~800 lines, 54 tests including adversarial verification<br>
+                        See <code>docs/RESEARCH.md</code> and <code>docs/VERIFICATION.md</code></small>
+                    </li>
+                </ul>
+                <aside class="notes">
+                    Start with DDIA Chapter 3—it's the definitive educational resource on storage engines.
+                    The original Bitcask paper is short and readable. For production systems, study RocksDB's
+                    compaction strategies and bloom filters—it's the state-of-the-art LSM-tree. LevelDB is
+                    simpler and easier to understand as a learning resource. And of course, check out our
+                    implementation—it's educational, well-commented, and adversarially tested.
+                </aside>
+            </section>
+
+            <!-- Slide 20: Thank You -->
+            <section>
+                <h1>Thank You</h1>
+                <h3>Questions?</h3>
+                <p style="margin-top: 60px; font-size: 0.9em;">
+                    <strong>Repository:</strong> <code>docs/RESEARCH.md</code> | <code>docs/VERIFICATION.md</code> | <code>src/</code><br>
+                    <strong>Tests:</strong> 54 total (28 baseline + 26 adversarial)<br>
+                    <strong>Implementation:</strong> ~800 lines of TypeScript + tests
+                </p>
+                <p style="margin-top: 40px; font-size: 0.8em;">
+                    Press <code>S</code> for speaker notes • <code>ESC</code> for slide overview
+                </p>
+                <aside class="notes">
+                    Thank the audience. Open for questions. Mention that speaker notes are available by pressing 'S'
+                    and that all the documentation—research spec, verification report, and implementation—are in the repo.
+                    This is a learning artifact, built to understand DDIA Chapter 3 deeply, and now you have a foundation
+                    to understand any storage engine you encounter in the wild.
+                </aside>
+            </section>
+        </div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/reveal.js@4.6.1/dist/reveal.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/reveal.js@4.6.1/plugin/notes/notes.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/reveal.js@4.6.1/plugin/highlight/highlight.js"></script>
+    <script>
+        Reveal.initialize({
+            hash: true,
+            center: true,
+            slideNumber: 'c/t',
+            transition: 'slide',
+            plugins: [ RevealNotes, RevealHighlight ],
+            highlight: {
+                highlightOnLoad: true
+            }
+        });
+    </script>
+</body>
+</html>

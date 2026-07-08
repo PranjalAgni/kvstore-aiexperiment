@@ -1,0 +1,38 @@
+{
+  "name": "bitcask-kvstore",
+  "version": "1.0.0",
+  "description": "Educational Bitcask-style log-structured key-value store inspired by DDIA Chapter 3",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "demo": "tsx src/cli.ts",
+    "present": "npx serve presentation -p 8080",
+    "clean": "rm -rf dist"
+  },
+  "keywords": [
+    "bitcask",
+    "key-value",
+    "log-structured",
+    "storage",
+    "database"
+  ],
+  "author": "",
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "ts-node": "^10.9.2",
+    "tsx": "^4.16.0",
+    "typescript": "^5.5.0",
+    "vitest": "^2.0.0"
+  },
+  "dependencies": {
+    "crc-32": "^1.2.2"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
