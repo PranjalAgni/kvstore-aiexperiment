@@ -104,6 +104,11 @@
 
   .mermaid { display:flex; justify-content:center; }
   .mermaid svg { max-height: 46vh; height:auto; }
+  /* keep diagram labels legible on the dark container */
+  .mermaid .nodeLabel, .mermaid .edgeLabel, .mermaid .cluster-label, .mermaid span.nodeLabel { color:#f3f4f6 !important; }
+  .mermaid .edgeLabel { background:#0e1014 !important; }
+  .mermaid .edgeLabel p, .mermaid .edgeLabel rect { background-color:#0e1014 !important; fill:#0e1014 !important; }
+  .mermaid .cluster rect { stroke:rgba(212,175,55,0.5) !important; fill:#12161f !important; }
 
   table.cmp { width:100%; border-collapse:separate; border-spacing:0; font-size: clamp(.7rem,1.2vw,.9rem); }
   table.cmp th, table.cmp td { padding:.6rem .8rem; text-align:left; border-bottom:1px solid rgba(255,255,255,0.08); vertical-align:top; }
@@ -112,8 +117,9 @@
   table.cmp td:first-child { color: rgba(255,255,255,0.6); font-weight:600; }
 
   .progress-rail { position:fixed; top:0; left:0; height:3px; background:linear-gradient(90deg,#d4af37,#6fd0f7); width:0; z-index:50; transition:width .15s ease; }
-  .navhint { position:fixed; bottom:1rem; left:50%; transform:translateX(-50%); z-index:40; font-size:.72rem; color:rgba(255,255,255,0.4); display:flex; gap:1rem; align-items:center; }
-  .navhint kbd { font-family:"JetBrains Mono"; background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.15); border-radius:6px; padding:.1rem .4rem; font-size:.68rem; }
+  .navhint { position:fixed; bottom:1rem; left:50%; transform:translateX(-50%); z-index:40; font-size:.72rem; line-height:1.9; color:rgba(255,255,255,0.4); display:flex; gap:1rem; align-items:center; }
+  .navhint span { display:inline-flex; align-items:center; gap:.3rem; }
+  .navhint kbd { display:inline-flex; align-items:center; font-family:"JetBrains Mono"; background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.15); border-radius:6px; padding:.15rem .45rem; font-size:.68rem; line-height:1; }
 
   h1.title { font-size: clamp(2.2rem, 6vw, 4.4rem); font-weight:700; line-height:1.05; letter-spacing:-.02em; }
   h2.head { font-size: clamp(1.5rem, 3.4vw, 2.6rem); font-weight:700; line-height:1.1; letter-spacing:-.015em; }
@@ -557,16 +563,29 @@ flowchart TD
   import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.15.0/dist/mermaid.esm.min.mjs";
   mermaid.initialize({
     startOnLoad: true,
-    securityLevel: "strict",
+    securityLevel: "loose",   // allow <br/> HTML labels in nodes
     theme: "base",
+    flowchart: { htmlLabels: true, curve: "basis", nodeSpacing: 45, rankSpacing: 55, padding: 12 },
     themeVariables: {
       background: "#0e1014",
-      primaryColor: "#15181f",
-      primaryTextColor: "#e8e8ea",
-      primaryBorderColor: "#d4af37",
-      lineColor: "#6fd0f7",
-      secondaryColor: "#141821",
-      tertiaryColor: "#141821",
+      // Node fills: clearly lighter than the #0e1014 container so boxes read
+      primaryColor: "#232a38",
+      primaryTextColor: "#f3f4f6",
+      primaryBorderColor: "#e8c766",
+      secondaryColor: "#1c2432",
+      secondaryTextColor: "#f3f4f6",
+      secondaryBorderColor: "#6fd0f7",
+      tertiaryColor: "#1c2432",
+      tertiaryTextColor: "#f3f4f6",
+      tertiaryBorderColor: "#6fd0f7",
+      // Cluster (subgraph) boxes
+      clusterBkg: "#12161f",
+      clusterBorder: "rgba(212,175,55,0.45)",
+      // Edges + their labels
+      lineColor: "#7fb3ff",
+      edgeLabelBackground: "#0e1014",
+      nodeTextColor: "#f3f4f6",
+      titleColor: "#e8c766",
       fontFamily: "JetBrains Mono, monospace",
       fontSize: "14px"
     }

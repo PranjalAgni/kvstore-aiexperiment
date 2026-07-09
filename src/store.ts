@@ -240,8 +240,10 @@ export class BitcaskStore {
         }
       }
 
-      // Compact into a new merged segment
-      const mergedPath = await compactSegments(segmentPaths, this.dataDir, this.nextSegmentId);
+      // Compact into a new merged segment. We pass the in-memory index so
+      // compaction carries forward only globally-live records (the index is
+      // stable here because we hold the write lock).
+      const mergedPath = await compactSegments(segmentPaths, this.dataDir, this.nextSegmentId, this.index);
       this.nextSegmentId++;
 
       // Update the index to point to the new segment

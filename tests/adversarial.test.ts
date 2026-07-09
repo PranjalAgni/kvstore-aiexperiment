@@ -81,6 +81,43 @@ describe('ADVERSARIAL: Compaction Correctness', () => {
     await store.close();
   });
 
+  it('should NOT resurrect stale values after reopen when compaction merges an older segment (timestamp tie)', async () => {
+    // Bug: compactSegments picked the latest value *within the compacted subset*,
+    // ignoring the global index. If the live value lives in a NON-compacted newer
+    // segment, the merged segment (which gets the HIGHEST id) carries the stale
+    // value forward. On reopen, recovery scans by id order with last-write-wins on
+    // equal timestamps, so the high-id merged file resurrects the stale value.
+    //
+    // Freeze the clock so every write shares one timestamp — the exact tie that
+    // happens on a fast machine writing within a single millisecond.
+    const realNow = Date.now.bind(Date);
+    const fixed = realNow();
+    Date.now = () => fixed;
+    try {
+      // Tiny segments so each put rolls over into its own segment (deterministic layout).
+      const store = await BitcaskStore.open(TEST_DIR, { maxSegmentSize: 40 });
+      await store.put('X', 'STALE_VALUE_0000'); // oldest segment holds X=stale
+      await store.put('p', 'padpadpadpad');
+      await store.put('X', 'FRESH_VALUE_0001'); // newer (non-compacted) segment holds X=fresh
+      await store.put('q', 'padpadpadpad');
+      await store.put('r', 'padpadpadpad');
+
+      expect(await store.get('X')).toBe('FRESH_VALUE_0001');
+
+      // compact() merges the 2 OLDEST closed segments — the ones carrying X=stale.
+      await store.compact();
+      expect(await store.get('X')).toBe('FRESH_VALUE_0001');
+      await store.close();
+
+      // Reopen: index rebuilt purely from segment files on disk.
+      const store2 = await BitcaskStore.open(TEST_DIR);
+      expect(await store2.get('X')).toBe('FRESH_VALUE_0001');
+      await store2.close();
+    } finally {
+      Date.now = realNow;
+    }
+  });
+
   it('should preserve deletions across compaction', async () => {
     const store = await BitcaskStore.open(TEST_DIR, { maxSegmentSize: 512 });
 

@@ -41,35 +41,47 @@ interface RecordLocation {
  * Returns the new merged segment file path.
  *
  * Algorithm:
- * 1. Scan all input segments and record the latest LOCATION per key. The scan
- *    callback is synchronous (scanRecords does not await async callbacks), so
- *    we must not read values here — we only remember where each winner lives.
+ * 1. Scan all input segments and record, per key, the record whose location the
+ *    global index currently points at — i.e. the *globally live* version. We
+ *    must consult the index, NOT just the latest record within this subset: the
+ *    live value for a key may live in a segment that is NOT being compacted
+ *    (e.g. a newer active/closed segment). Carrying forward the subset-local
+ *    latest would resurrect a stale value once the merged segment (which is
+ *    assigned the highest segment id) is scanned last on reopen. The scan
+ *    callback is synchronous (scanRecords does not await async callbacks), so we
+ *    only remember where each live record lives here.
  * 2. For each surviving (non-tombstone) key, read its value and append it to a
  *    new merged segment. This also avoids reading stale/overwritten values.
  * 3. Close and fsync the new segment.
  * 4. Return the path for atomic swap by caller.
+ *
+ * The caller must hold the write lock so the index is stable for the duration
+ * of the scan (see BitcaskStore.compact).
  */
 export async function compactSegments(
   segmentPaths: string[],
   dataDir: string,
-  nextSegmentId: number
+  nextSegmentId: number,
+  index: MemIndex
 ): Promise<string> {
   if (segmentPaths.length === 0) {
     throw new Error('No segments to compact');
   }
 
-  // Phase 1: Scan all segments and record the latest location per key.
-  // Segments are processed oldest → newest and records within a segment are in
-  // append order, so ">=" makes a later write win on equal timestamps
-  // (last-write-wins, consistent with recovery.ts).
-  const latest = new Map<string, RecordLocation>();
+  // Phase 1: Scan all segments and keep only records that the global index
+  // currently points at (fileId + valuePos must match). A record in the
+  // compacted subset that the index no longer references has been superseded —
+  // whether by a later write within this subset OR by a write in a segment we
+  // are not compacting — and must be dropped as stale.
+  const survivors = new Map<string, RecordLocation>();
 
   for (const segmentPath of segmentPaths) {
+    const fileId = path.basename(segmentPath);
     const segment = new Segment(segmentPath);
     await segment.scanRecords((key, timestamp, valuePos, valueSize) => {
-      const existing = latest.get(key);
-      if (!existing || timestamp >= existing.timestamp) {
-        latest.set(key, { segmentPath, valuePos, valueSize, timestamp });
+      const live = index.get(key);
+      if (live && live.fileId === fileId && live.valuePos === valuePos) {
+        survivors.set(key, { segmentPath, valuePos, valueSize, timestamp });
       }
     });
   }
@@ -90,7 +102,7 @@ export async function compactSegments(
     return s;
   };
 
-  for (const [key, loc] of latest) {
+  for (const [key, loc] of survivors) {
     // Drop tombstones (deleted keys) — nothing to carry forward.
     if (loc.valueSize === TOMBSTONE_VALUE_SIZE) {
       continue;
