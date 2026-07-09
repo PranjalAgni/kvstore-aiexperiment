@@ -216,35 +216,44 @@ export class BitcaskStore {
   async compact(): Promise<void> {
     this.ensureOpen();
 
-    // Only compact if we have at least 2 closed segments
-    if (this.closedSegments.length < 2) {
-      return; // Nothing to compact
-    }
-
-    // Select the two oldest segments for compaction
-    const segmentsToCompact = this.closedSegments.slice(0, 2);
-    const segmentPaths = segmentsToCompact.map(s => s.filePath);
-
-    // Close these segments (they're immutable anyway)
-    for (const segment of segmentsToCompact) {
-      if (segment.isOpen()) {
-        await segment.close();
+    // Serialize compaction with all other writes. Compaction is a write on the
+    // segment set: it allocates a new segment id (shared with rolloverSegment),
+    // mutates closedSegments, and rewrites index entries. If it ran concurrently
+    // with a put/delete whose rollover reads-then-increments the same
+    // nextSegmentId, both would mint the same segment_<id>.dat filename and
+    // clobber each other's file — silent data loss. The single-writer invariant
+    // (DDIA §3.1) covers compaction, so we run it under the same write lock.
+    return this.withWriteLock(async () => {
+      // Only compact if we have at least 2 closed segments
+      if (this.closedSegments.length < 2) {
+        return; // Nothing to compact
       }
-    }
 
-    // Compact into a new merged segment
-    const mergedPath = await compactSegments(segmentPaths, this.dataDir, this.nextSegmentId);
-    this.nextSegmentId++;
+      // Select the two oldest segments for compaction
+      const segmentsToCompact = this.closedSegments.slice(0, 2);
+      const segmentPaths = segmentsToCompact.map(s => s.filePath);
 
-    // Update the index to point to the new segment
-    await updateIndexAfterCompaction(mergedPath, segmentPaths, this.index);
+      // Close these segments (they're immutable anyway)
+      for (const segment of segmentsToCompact) {
+        if (segment.isOpen()) {
+          await segment.close();
+        }
+      }
 
-    // Delete the old segments
-    await deleteOldSegments(segmentPaths);
+      // Compact into a new merged segment
+      const mergedPath = await compactSegments(segmentPaths, this.dataDir, this.nextSegmentId);
+      this.nextSegmentId++;
 
-    // Update our closed segments list
-    this.closedSegments = this.closedSegments.filter(s => !segmentsToCompact.includes(s));
-    this.closedSegments.push(new Segment(mergedPath));
+      // Update the index to point to the new segment
+      await updateIndexAfterCompaction(mergedPath, segmentPaths, this.index);
+
+      // Delete the old segments
+      await deleteOldSegments(segmentPaths);
+
+      // Update our closed segments list
+      this.closedSegments = this.closedSegments.filter(s => !segmentsToCompact.includes(s));
+      this.closedSegments.push(new Segment(mergedPath));
+    });
   }
 
   /**

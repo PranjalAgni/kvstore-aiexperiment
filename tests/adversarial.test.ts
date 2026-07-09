@@ -700,4 +700,44 @@ describe('ADVERSARIAL: Compaction with Active Segment', () => {
 
     await store.close();
   });
+
+  it('should not lose data when compaction races concurrent writes', async () => {
+    // compact() must be serialized with put/delete under the write lock.
+    // Both compaction and put-triggered rollover read-then-increment the same
+    // nextSegmentId to mint a segment_<id>.dat filename; if they interleave
+    // they allocate the same id and clobber each other's file. Small segments
+    // make puts roll over frequently so the race window is wide.
+    const store = await BitcaskStore.open(TEST_DIR, { maxSegmentSize: 256 });
+
+    // Build up several closed segments with known keys.
+    const expected = new Map<string, string>();
+    for (let i = 0; i < 40; i++) {
+      const key = `key${i}`;
+      const value = `value-${i}`;
+      await store.put(key, value);
+      expected.set(key, value);
+    }
+
+    // Fire compaction concurrently with a burst of rollover-triggering puts.
+    const puts: Promise<void>[] = [];
+    for (let i = 40; i < 60; i++) {
+      const key = `key${i}`;
+      const value = `value-${i}`;
+      puts.push(store.put(key, value).then(() => { expected.set(key, value); }));
+    }
+    await Promise.all([store.compact(), ...puts]);
+
+    // Every key we successfully wrote must survive, both live...
+    for (const [key, value] of expected) {
+      expect(await store.get(key)).toBe(value);
+    }
+
+    // ...and after a reopen (index rebuilt from the segment files on disk).
+    await store.close();
+    const reopened = await BitcaskStore.open(TEST_DIR);
+    for (const [key, value] of expected) {
+      expect(await reopened.get(key)).toBe(value);
+    }
+    await reopened.close();
+  });
 });
