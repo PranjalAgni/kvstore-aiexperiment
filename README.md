@@ -111,6 +111,7 @@ The CLI starts a REPL with commands:
 - `keys` — List all active keys
 - `compact` — Trigger compaction
 - `stats` — Show store statistics
+- `help` — Show available commands
 - `exit` — Close and exit
 
 ## Known Limitations
@@ -139,13 +140,18 @@ This is an educational project, not a production database. Known limitations:
 
 ## Presentation
 
-An educational slide deck teaching the concepts behind this implementation is available:
+Two self-contained educational decks teaching the concepts behind this implementation are available:
 
-**View the deck:**
+- **`presentation/index.html`** — a reveal.js slide deck (arrow-key navigation, speaker notes).
+- **`.lavish/kvstore-deck.html`** — a single-scroll deck produced with the LAVISH skill.
+
+**View the reveal.js deck:**
 - **Option 1 (file):** Open `presentation/index.html` directly in your browser
 - **Option 2 (served):** Run `npm run present` and navigate to `http://localhost:8080`
 
-The presentation covers:
+**View the LAVISH deck:** Open `.lavish/kvstore-deck.html` directly in your browser.
+
+The presentations cover:
 - Log-structured storage fundamentals
 - The Bitcask model (append-only log + hash index)
 - Binary record format
@@ -154,7 +160,7 @@ The presentation covers:
 - The concurrency bug we found and fixed
 - Comparison with LSM-trees and B-trees
 
-**Speaker notes:** Press `S` during the presentation to see teaching narration for each slide.
+**Speaker notes:** In the reveal.js deck, press `S` during the presentation to see teaching narration for each slide.
 
 ## Project Structure
 
@@ -170,11 +176,16 @@ src/
   cli.ts            - Interactive REPL demo
 
 tests/
-  store.test.ts     - Integration tests for BitcaskStore
-  record.test.ts    - Unit tests for record encoding/decoding
+  store.test.ts       - Integration tests for BitcaskStore
+  record.test.ts      - Unit tests for record encoding/decoding
+  segment.test.ts     - Unit tests for segment scan/recovery
+  adversarial.test.ts - Adversarial tests (compaction, concurrency, crash recovery)
 
 presentation/
   index.html        - Self-contained reveal.js teaching deck
+
+.lavish/
+  kvstore-deck.html - Self-contained LAVISH teaching deck (single-scroll)
 ```
 
 ## References
