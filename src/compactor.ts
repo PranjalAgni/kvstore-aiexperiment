@@ -23,11 +23,17 @@ export interface CompactionOptions {
   index: MemIndex;
 }
 
-interface RecordData {
-  key: string;
-  value: string | null; // null for tombstones
+/**
+ * The winning (latest) location for a key across the segments being compacted.
+ * We record only the *location* during the scan phase — reading values is
+ * deferred to Phase 2 because scanRecords invokes its callback synchronously
+ * and does not await async work (see Segment.scanRecords).
+ */
+interface RecordLocation {
+  segmentPath: string;
+  valuePos: number;
+  valueSize: number; // -1 for tombstones
   timestamp: number;
-  valueSize: number;
 }
 
 /**
@@ -35,10 +41,13 @@ interface RecordData {
  * Returns the new merged segment file path.
  *
  * Algorithm:
- * 1. Scan all input segments and collect records into a map (latest per key)
- * 2. Write surviving records to a new temporary segment
- * 3. Close and fsync the new segment
- * 4. Return the path for atomic swap by caller
+ * 1. Scan all input segments and record the latest LOCATION per key. The scan
+ *    callback is synchronous (scanRecords does not await async callbacks), so
+ *    we must not read values here — we only remember where each winner lives.
+ * 2. For each surviving (non-tombstone) key, read its value and append it to a
+ *    new merged segment. This also avoids reading stale/overwritten values.
+ * 3. Close and fsync the new segment.
+ * 4. Return the path for atomic swap by caller.
  */
 export async function compactSegments(
   segmentPaths: string[],
@@ -49,50 +58,46 @@ export async function compactSegments(
     throw new Error('No segments to compact');
   }
 
-  // Phase 1: Scan all segments and build a map of latest values per key
-  const recordMap = new Map<string, RecordData>();
+  // Phase 1: Scan all segments and record the latest location per key.
+  // Segments are processed oldest → newest and records within a segment are in
+  // append order, so ">=" makes a later write win on equal timestamps
+  // (last-write-wins, consistent with recovery.ts).
+  const latest = new Map<string, RecordLocation>();
 
   for (const segmentPath of segmentPaths) {
     const segment = new Segment(segmentPath);
-    await segment.scanRecords(async (key, timestamp, valuePos, valueSize) => {
-      // Determine if this is a tombstone
-      const isTombstone = valueSize === TOMBSTONE_VALUE_SIZE;
-
-      // Read the value if not a tombstone
-      let value: string | null = null;
-      if (!isTombstone && valueSize > 0) {
-        const segment = new Segment(segmentPath);
-        const valueBuffer = await segment.readValue(valuePos, valueSize);
-        value = valueBuffer.toString('utf-8');
-      }
-
-      // Check if we should keep this record (latest timestamp wins)
-      const existing = recordMap.get(key);
-      if (!existing || timestamp > existing.timestamp) {
-        recordMap.set(key, {
-          key,
-          value,
-          timestamp,
-          valueSize
-        });
+    await segment.scanRecords((key, timestamp, valuePos, valueSize) => {
+      const existing = latest.get(key);
+      if (!existing || timestamp >= existing.timestamp) {
+        latest.set(key, { segmentPath, valuePos, valueSize, timestamp });
       }
     });
   }
 
-  // Phase 2: Write surviving records to a new merged segment
+  // Phase 2: Read each surviving value and write it to the new merged segment.
   const mergedPath = path.join(dataDir, `segment_${String(nextSegmentId).padStart(6, '0')}.dat`);
   const mergedSegment = new Segment(mergedPath);
   await mergedSegment.open();
 
-  for (const record of recordMap.values()) {
-    // Skip tombstones that are the final state (compaction removes them)
-    // Keep tombstones only if they're needed (but in our simple model, we drop them all)
-    if (record.valueSize === TOMBSTONE_VALUE_SIZE) {
-      continue; // Drop deleted keys
+  // Cache one Segment per source path so we don't reconstruct it per key.
+  const readSegments = new Map<string, Segment>();
+  const segmentFor = (p: string): Segment => {
+    let s = readSegments.get(p);
+    if (!s) {
+      s = new Segment(p);
+      readSegments.set(p, s);
+    }
+    return s;
+  };
+
+  for (const [key, loc] of latest) {
+    // Drop tombstones (deleted keys) — nothing to carry forward.
+    if (loc.valueSize === TOMBSTONE_VALUE_SIZE) {
+      continue;
     }
 
-    // Encode and write the record
-    const recordBuffer = encodeRecord(record.key, record.value || '', record.timestamp);
+    const valueBuffer = await segmentFor(loc.segmentPath).readValue(loc.valuePos, loc.valueSize);
+    const recordBuffer = encodeRecord(key, valueBuffer.toString('utf-8'), loc.timestamp);
     await mergedSegment.append(recordBuffer);
   }
 

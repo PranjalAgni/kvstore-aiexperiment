@@ -1,0 +1,643 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="luxury">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bitcask KV Store · A DDIA Ch.3 Walkthrough</title>
+
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/daisyui@5.5.19/daisyui.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/daisyui@5.5.19/themes.css">
+<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.2.4/dist/index.global.js"></script>
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  :where(.grid, .flex) > * { min-width: 0; }
+  :where(p, h1, h2, h3, h4, li, td, th, .badge) { overflow-wrap: anywhere; }
+  :where(img, svg) { max-width: 100%; }
+
+  html { scroll-behavior: smooth; }
+  body {
+    font-family: "Space Grotesk", system-ui, sans-serif;
+    margin: 0;
+    background:
+      radial-gradient(1200px 600px at 15% -10%, rgba(212,175,55,0.10), transparent 60%),
+      radial-gradient(1000px 700px at 110% 120%, rgba(79,195,247,0.08), transparent 55%),
+      #0b0b0d;
+  }
+  code, pre, .mono { font-family: "JetBrains Mono", ui-monospace, monospace; }
+
+  /* Scroll-snap deck: each slide is exactly one viewport tall, so nothing overflows */
+  .deck { height: 100dvh; overflow-y: scroll; scroll-snap-type: y mandatory; scroll-padding: 0; }
+  .slide {
+    height: 100dvh; scroll-snap-align: start; scroll-snap-stop: always;
+    display: flex; flex-direction: column; justify-content: center;
+    padding: clamp(1.5rem, 4vh, 3.5rem) clamp(1.5rem, 6vw, 6rem);
+    position: relative; overflow: hidden;
+  }
+  .slide-inner { width: 100%; max-width: 1180px; margin: 0 auto; }
+
+  .kicker {
+    letter-spacing: .28em; text-transform: uppercase;
+    font-size: .72rem; font-weight: 600; color: #d4af37;
+  }
+  .gold { color: #e8c766; }
+  .cyan { color: #6fd0f7; }
+  .green { color: #8fdca0; }
+  .rose { color: #ff8a8a; }
+
+  .glass {
+    background: linear-gradient(160deg, rgba(255,255,255,0.055), rgba(255,255,255,0.02));
+    border: 1px solid rgba(255,255,255,0.09);
+    border-radius: 18px;
+    backdrop-filter: blur(6px);
+    box-shadow: 0 20px 50px -30px rgba(0,0,0,0.9);
+  }
+  .glass-gold { border-color: rgba(212,175,55,0.35); box-shadow: 0 0 0 1px rgba(212,175,55,0.12), 0 20px 60px -30px rgba(212,175,55,0.4); }
+  .glass-rose { border-color: rgba(255,90,90,0.35); }
+  .glass-cyan { border-color: rgba(79,195,247,0.30); }
+
+  .chip {
+    display:inline-flex; align-items:center; gap:.4rem;
+    padding:.28rem .7rem; border-radius:999px; font-size:.74rem; font-weight:600;
+    background: rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.12);
+  }
+
+  .num-badge {
+    position:absolute; top: clamp(1.2rem,3vh,2rem); right: clamp(1.2rem,4vw,3rem);
+    font-size:.8rem; color: rgba(255,255,255,0.35); letter-spacing:.1em;
+  }
+
+  /* code blocks — compact, fit in slide */
+  pre.code {
+    background: #111318; border:1px solid rgba(255,255,255,0.08); border-radius:14px;
+    padding: 1rem 1.15rem; font-size: clamp(.68rem, 1.15vw, .86rem); line-height:1.55;
+    overflow:auto; color:#e6e6e6; margin:0;
+  }
+  pre.code .c { color:#7d8590; }         /* comment */
+  pre.code .k { color:#ff9f6f; }         /* keyword */
+  pre.code .s { color:#8fdca0; }         /* string */
+  pre.code .f { color:#6fd0f7; }         /* fn/type */
+  pre.code .n { color:#e8c766; }         /* number/const */
+  pre.code .del { display:block; background: rgba(255,80,80,0.13); }
+  pre.code .add { display:block; background: rgba(120,220,140,0.13); }
+
+  .hexrow { display:grid; grid-template-columns: 3.2rem 1fr; gap:.5rem; align-items:center; }
+
+  /* record byte-strip */
+  .bytes { display:flex; gap:6px; flex-wrap:wrap; }
+  .byte {
+    border-radius:10px; padding:.55rem .7rem; text-align:center; border:1px solid rgba(255,255,255,0.12);
+    font-size:.72rem; line-height:1.2;
+  }
+  .byte b { display:block; font-family:"JetBrains Mono"; font-size:.82rem; }
+  .byte small { color: rgba(255,255,255,0.55); font-size:.62rem; }
+  .b-crc  { background: rgba(255,90,90,0.15); }
+  .b-ts   { background: rgba(212,175,55,0.15); }
+  .b-ks   { background: rgba(79,195,247,0.15); }
+  .b-vs   { background: rgba(147,112,219,0.18); }
+  .b-key  { background: rgba(143,220,160,0.15); }
+  .b-val  { background: rgba(255,255,255,0.08); }
+
+  .mermaid { display:flex; justify-content:center; }
+  .mermaid svg { max-height: 46vh; height:auto; }
+
+  table.cmp { width:100%; border-collapse:separate; border-spacing:0; font-size: clamp(.7rem,1.2vw,.9rem); }
+  table.cmp th, table.cmp td { padding:.6rem .8rem; text-align:left; border-bottom:1px solid rgba(255,255,255,0.08); vertical-align:top; }
+  table.cmp thead th { color:#e8c766; font-size:.72rem; letter-spacing:.12em; text-transform:uppercase; }
+  table.cmp tbody tr:hover { background: rgba(255,255,255,0.03); }
+  table.cmp td:first-child { color: rgba(255,255,255,0.6); font-weight:600; }
+
+  .progress-rail { position:fixed; top:0; left:0; height:3px; background:linear-gradient(90deg,#d4af37,#6fd0f7); width:0; z-index:50; transition:width .15s ease; }
+  .navhint { position:fixed; bottom:1rem; left:50%; transform:translateX(-50%); z-index:40; font-size:.72rem; color:rgba(255,255,255,0.4); display:flex; gap:1rem; align-items:center; }
+  .navhint kbd { font-family:"JetBrains Mono"; background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.15); border-radius:6px; padding:.1rem .4rem; font-size:.68rem; }
+
+  h1.title { font-size: clamp(2.2rem, 6vw, 4.4rem); font-weight:700; line-height:1.05; letter-spacing:-.02em; }
+  h2.head { font-size: clamp(1.5rem, 3.4vw, 2.6rem); font-weight:700; line-height:1.1; letter-spacing:-.015em; }
+  .lead { font-size: clamp(1rem, 1.7vw, 1.35rem); color: rgba(255,255,255,0.7); }
+
+  .flow-pill {
+    display:flex; align-items:center; gap:.6rem; padding:.9rem 1.1rem; border-radius:14px;
+    background: rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.1);
+  }
+</style>
+</head>
+<body class="text-base-content">
+<div class="progress-rail" id="rail"></div>
+
+<div class="deck" id="deck">
+
+  <!-- 1 · TITLE -->
+  <section class="slide">
+    <span class="num-badge">01</span>
+    <div class="slide-inner text-center">
+      <span class="kicker">Designing Data-Intensive Applications · Chapter 3</span>
+      <h1 class="title mt-6">Building a <span class="gold">Bitcask</span><br>Key-Value Store</h1>
+      <p class="lead mt-6 mx-auto" style="max-width:44rem">
+        A hand-rolled, log-structured storage engine in TypeScript — built to <em>understand</em>
+        how databases actually persist and retrieve data.
+      </p>
+      <div class="flex flex-wrap gap-3 justify-center mt-9">
+        <span class="chip">📓 Append-only log</span>
+        <span class="chip">🔑 In-memory hash index</span>
+        <span class="chip">♻️ Compaction</span>
+        <span class="chip">🪦 Tombstones</span>
+        <span class="chip">🛡️ Crash recovery</span>
+      </div>
+      <p class="mt-9 text-sm" style="color:rgba(255,255,255,0.4)">
+        Educational artifact · not a production Redis replacement · <span class="green">54 tests, all green</span>
+      </p>
+    </div>
+  </section>
+
+  <!-- 2 · THE PROBLEM -->
+  <section class="slide">
+    <span class="num-badge">02</span>
+    <div class="slide-inner">
+      <span class="kicker">The starting point</span>
+      <h2 class="head mt-3">The world's simplest database</h2>
+      <p class="lead mt-3">Two bash functions. It genuinely works — until it doesn't.</p>
+      <div class="grid md:grid-cols-2 gap-6 mt-7 items-center">
+        <pre class="code"><span class="c">#!/bin/bash</span>
+<span class="f">db_set</span> () { <span class="k">echo</span> <span class="s">"$1,$2"</span> &gt;&gt; db.txt; }   <span class="c"># append</span>
+<span class="f">db_get</span> () { <span class="k">grep</span> <span class="s">"^$1,"</span> db.txt \
+             | <span class="k">tail</span> -n 1 | <span class="k">cut</span> -d, -f2; } <span class="c"># scan</span></pre>
+        <div class="flex flex-col gap-4">
+          <div class="glass glass-green p-4" style="border-color:rgba(143,220,160,.3)">
+            <div class="green font-semibold text-sm">✔ Writes are O(1)</div>
+            <p class="text-sm mt-1" style="color:rgba(255,255,255,.7)">Appending to the end of a file is the fastest thing a disk can do.</p>
+          </div>
+          <div class="glass glass-rose p-4">
+            <div class="rose font-semibold text-sm">✘ Reads are O(n)</div>
+            <p class="text-sm mt-1" style="color:rgba(255,255,255,.7)"><code>grep</code> rescans the whole file every time. At 10M records, every read crawls.</p>
+          </div>
+        </div>
+      </div>
+      <div class="glass glass-gold p-4 mt-6">
+        <span class="gold font-semibold">The tension of every storage engine →</span>
+        a good <em>write</em> format is a bad <em>read</em> format. The fix is an <b>index</b>.
+      </div>
+    </div>
+  </section>
+
+  <!-- 3 · SEQUENTIAL vs RANDOM -->
+  <section class="slide">
+    <span class="num-badge">03</span>
+    <div class="slide-inner">
+      <span class="kicker">Why append-only</span>
+      <h2 class="head mt-3">Sequential I/O is <span class="gold">king</span></h2>
+      <p class="lead mt-3">The core bet of log-structured storage: never seek, always append.</p>
+      <div class="grid md:grid-cols-2 gap-6 mt-8">
+        <div class="glass glass-green p-6 text-center">
+          <div class="text-sm" style="color:rgba(255,255,255,.6)">Sequential write</div>
+          <div class="text-5xl font-bold green mt-2">~100–500<span class="text-2xl"> MB/s</span></div>
+          <div class="text-sm mt-2" style="color:rgba(255,255,255,.55)">head never moves · controller batches</div>
+        </div>
+        <div class="glass glass-rose p-6 text-center">
+          <div class="text-sm" style="color:rgba(255,255,255,.6)">Random write (HDD)</div>
+          <div class="text-5xl font-bold rose mt-2">~1–10<span class="text-2xl"> MB/s</span></div>
+          <div class="text-sm mt-2" style="color:rgba(255,255,255,.55)">seek + rotational latency per op</div>
+        </div>
+      </div>
+      <div class="grid sm:grid-cols-3 gap-3 mt-6">
+        <div class="flow-pill"><span class="gold">①</span> No seek time (HDD)</div>
+        <div class="flow-pill"><span class="gold">②</span> Less write amplification (SSD)</div>
+        <div class="flow-pill"><span class="gold">③</span> Cache & controller batch it</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4 · THE BITCASK MODEL (diagram) -->
+  <section class="slide">
+    <span class="num-badge">04</span>
+    <div class="slide-inner">
+      <span class="kicker">The model</span>
+      <h2 class="head mt-3">Log on disk · hash map in memory</h2>
+      <div class="glass p-5 mt-6" style="background:#0e1014">
+        <pre class="mermaid">
+flowchart LR
+    subgraph RAM["🧠 In-memory index (Map)"]
+      direction TB
+      I1["player:7 → seg&nbsp;002 @ 128"]
+      I2["player:9 → seg&nbsp;002 @ 210"]
+      I3["room:3&nbsp;&nbsp; → active @ 44"]
+    end
+    subgraph DISK["💽 Append-only log (immutable + active)"]
+      direction TB
+      S1["segment_000001.dat"]
+      S2["segment_000002.dat"]
+      A["segment_active.dat  ⟵ writes append here"]
+    end
+    W["put / delete"] -->|"1 append record"| A
+    W -.->|"2 update pointer"| RAM
+    G["get(key)"] -->|"1 O(1) lookup"| RAM
+    RAM -->|"2 seek + read value"| DISK
+        </pre>
+      </div>
+      <div class="grid sm:grid-cols-2 gap-4 mt-5">
+        <div class="glass glass-cyan p-4"><span class="cyan font-semibold">Write</span> · append to active log, then point the key at that offset. Two O(1) steps.</div>
+        <div class="glass glass-cyan p-4"><span class="cyan font-semibold">Read</span> · one hash lookup → one disk seek. No scanning, ever.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5 · RECORD FORMAT (running example) -->
+  <section class="slide">
+    <span class="num-badge">05</span>
+    <div class="slide-inner">
+      <span class="kicker">On-disk format · our running example</span>
+      <h2 class="head mt-3"><code class="gold">put("player:7", "Zoë")</code></h2>
+      <p class="lead mt-2">Every record: an 18-byte header, then the key, then the value.</p>
+
+      <div class="glass p-5 mt-6">
+        <div class="bytes">
+          <div class="byte b-crc"><b>4B</b><small>CRC32</small></div>
+          <div class="byte b-ts"><b>8B</b><small>timestamp</small></div>
+          <div class="byte b-ks"><b>2B</b><small>keySize</small></div>
+          <div class="byte b-vs"><b>4B</b><small>valSize</small></div>
+          <div class="byte b-key" style="flex:1"><b>keySize B</b><small>"player:7" (8 bytes)</small></div>
+          <div class="byte b-val" style="flex:1"><b>valSize B</b><small>"Zoë" (4 bytes, UTF-8)</small></div>
+        </div>
+      </div>
+
+      <div class="grid md:grid-cols-2 gap-6 mt-6">
+        <ul class="text-sm space-y-2" style="color:rgba(255,255,255,.8)">
+          <li><span class="rose font-semibold">CRC32</span> — checksum over the rest of the record; catches torn writes.</li>
+          <li><span class="gold font-semibold">timestamp</span> — Unix ms; breaks ties during compaction (last write wins).</li>
+          <li><span class="cyan font-semibold">keySize</span> — u16, so keys up to 64&nbsp;KB.</li>
+          <li><span style="color:#b39ddb" class="font-semibold">valSize</span> — <b>signed</b> i32. The sign is the trick →</li>
+        </ul>
+        <div class="glass glass-gold p-4 self-center">
+          <div class="mono text-sm" style="color:rgba(255,255,255,.6)">valSize = <span class="green">4</span> &nbsp;→&nbsp; live value ("Zoë")</div>
+          <div class="mono text-sm mt-1" style="color:rgba(255,255,255,.6)">valSize = <span class="rose">-1</span> &nbsp;→&nbsp; 🪦 tombstone (deleted)</div>
+          <div class="text-xs mt-3" style="color:rgba(255,255,255,.45)">One signed integer encodes both "here's the data" and "this key is gone."</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6 · READ PATH -->
+  <section class="slide">
+    <span class="num-badge">06</span>
+    <div class="slide-inner">
+      <span class="kicker">The read path</span>
+      <h2 class="head mt-3"><code class="gold">get("player:7")</code> in three moves</h2>
+      <div class="grid md:grid-cols-3 gap-4 mt-7">
+        <div class="glass glass-cyan p-5">
+          <div class="text-3xl">①</div>
+          <div class="cyan font-semibold mt-2">Index lookup</div>
+          <p class="text-sm mt-1" style="color:rgba(255,255,255,.7)">Hash map → <code>{ fileId, valuePos, valueSize }</code>. Pure memory.</p>
+        </div>
+        <div class="glass glass-cyan p-5">
+          <div class="text-3xl">②</div>
+          <div class="cyan font-semibold mt-2">Seek</div>
+          <p class="text-sm mt-1" style="color:rgba(255,255,255,.7)">Open that segment, jump straight to <code>valuePos</code>.</p>
+        </div>
+        <div class="glass glass-cyan p-5">
+          <div class="text-3xl">③</div>
+          <div class="cyan font-semibold mt-2">Read value</div>
+          <p class="text-sm mt-1" style="color:rgba(255,255,255,.7)">Read exactly <code>valueSize</code> bytes → decode UTF-8.</p>
+        </div>
+      </div>
+      <pre class="code mt-6"><span class="k">async</span> <span class="f">get</span>(key: <span class="f">string</span>): <span class="f">Promise</span>&lt;<span class="f">string</span> | <span class="k">null</span>&gt; {
+  <span class="k">const</span> entry = <span class="k">this</span>.index.<span class="f">get</span>(key);
+  <span class="k">if</span> (!entry) <span class="k">return</span> <span class="k">null</span>;                          <span class="c">// never written</span>
+  <span class="k">if</span> (entry.valueSize === TOMBSTONE_VALUE_SIZE) <span class="k">return</span> <span class="k">null</span>;  <span class="c">// deleted 🪦</span>
+  <span class="k">const</span> seg = <span class="k">this</span>.<span class="f">findSegment</span>(entry.fileId);
+  <span class="k">return</span> (<span class="k">await</span> seg.<span class="f">readValue</span>(entry.valuePos, entry.valueSize)).<span class="f">toString</span>(<span class="s">'utf-8'</span>);
+}</pre>
+      <p class="mt-3 text-sm gold">One memory lookup + one seek = O(1), predictable latency.</p>
+    </div>
+  </section>
+
+  <!-- 7 · TOMBSTONES (running example continues) -->
+  <section class="slide">
+    <span class="num-badge">07</span>
+    <div class="slide-inner">
+      <span class="kicker">Deletes · the example evolves</span>
+      <h2 class="head mt-3">You can't erase a log. So you <span class="rose">bury</span> it.</h2>
+      <div class="glass p-5 mt-6" style="background:#0e1014">
+        <div class="text-sm mono" style="color:rgba(255,255,255,.55)">segment_active.dat grows forward →</div>
+        <div class="flex flex-wrap gap-2 mt-3 text-xs mono">
+          <span class="byte b-key">put player:7 = "Zoë"</span>
+          <span style="align-self:center">→</span>
+          <span class="byte b-key">put player:7 = "Zoë🏆"</span>
+          <span style="align-self:center">→</span>
+          <span class="byte b-crc">delete player:7 &nbsp;(valSize = -1)</span>
+        </div>
+        <div class="text-sm mt-4" style="color:rgba(255,255,255,.7)">
+          The index now points at the <span class="rose">tombstone</span> — the newest record wins, so <code>get("player:7")</code> returns <code>null</code>.
+          The old values still sit on disk… until compaction sweeps them.
+        </div>
+      </div>
+      <pre class="code mt-5"><span class="k">async</span> <span class="f">delete</span>(key: <span class="f">string</span>) {
+  <span class="k">return this</span>.<span class="f">withWriteLock</span>(<span class="k">async</span> () => {
+    <span class="k">await this</span>.activeSegment.<span class="f">append</span>(<span class="f">encodeTombstone</span>(key, <span class="f">Date</span>.<span class="f">now</span>()));
+    <span class="k">this</span>.index.<span class="f">set</span>(key, { ...meta, valueSize: TOMBSTONE_VALUE_SIZE }); <span class="c">// -1</span>
+  });
+}</pre>
+    </div>
+  </section>
+
+  <!-- 8 · SEGMENTS -->
+  <section class="slide">
+    <span class="num-badge">08</span>
+    <div class="slide-inner">
+      <span class="kicker">Segmentation</span>
+      <h2 class="head mt-3">One infinite file → many finite segments</h2>
+      <div class="grid md:grid-cols-3 gap-4 mt-7">
+        <div class="glass p-5">
+          <span class="chip mono">segment_000001.dat</span>
+          <p class="text-sm mt-3" style="color:rgba(255,255,255,.65)">Closed · immutable · safe to read & compact concurrently.</p>
+        </div>
+        <div class="glass p-5">
+          <span class="chip mono">segment_000002.dat</span>
+          <p class="text-sm mt-3" style="color:rgba(255,255,255,.65)">Closed · immutable.</p>
+        </div>
+        <div class="glass glass-gold p-5">
+          <span class="chip mono gold">segment_active.dat</span>
+          <p class="text-sm mt-3" style="color:rgba(255,255,255,.65)">The <b>only</b> writable file. All appends land here.</p>
+        </div>
+      </div>
+      <div class="glass glass-cyan p-5 mt-6">
+        <div class="cyan font-semibold text-sm">Rollover, when active hits <code>maxSegmentSize</code> (default 64&nbsp;MB, tunable for tests):</div>
+        <ol class="text-sm mt-2 space-y-1 mono" style="color:rgba(255,255,255,.75)">
+          <li>1 · <code>fsync()</code> + close active</li>
+          <li>2 · rename <span class="mono">active.dat → 000042.dat</span></li>
+          <li>3 · rewrite index pointers <span class="mono">active → 000042</span></li>
+          <li>4 · open a fresh <span class="mono">active.dat</span></li>
+        </ol>
+      </div>
+    </div>
+  </section>
+
+  <!-- 9 · COMPACTION before/after (running example) -->
+  <section class="slide">
+    <span class="num-badge">09</span>
+    <div class="slide-inner">
+      <span class="kicker">Compaction · garbage collection for logs</span>
+      <h2 class="head mt-3">Keep the newest, drop the dead</h2>
+      <div class="grid md:grid-cols-2 gap-6 mt-6 items-stretch">
+        <div class="glass glass-rose p-5">
+          <div class="rose font-semibold">BEFORE · 380&nbsp;KB</div>
+          <pre class="code mt-3" style="font-size:.74rem">player:7 = "Zoë"      <span class="c">← stale</span>
+player:9 = "Max"
+player:7 = "Zoë🏆"     <span class="c">← stale</span>
+room:3   = "lobby"
+player:7 = <span class="rose">🪦 tombstone</span>   <span class="c">← stale</span>
+player:9 = "Max²"     <span class="c">← newest</span>
+room:3   = <span class="rose">🪦 tombstone</span></pre>
+        </div>
+        <div class="glass glass-green p-5">
+          <div class="green font-semibold">AFTER · 120&nbsp;KB</div>
+          <pre class="code mt-3" style="font-size:.74rem">player:9 = "Max²"     <span class="green">← survives</span>
+
+<span class="c">dropped:
+  player:7  (all + tombstone)
+  player:9  old value
+  room:3    (tombstone)</span></pre>
+          <div class="mt-3 text-center">
+            <span class="chip green">▼ 68% space reclaimed</span>
+          </div>
+        </div>
+      </div>
+      <p class="mt-5 text-sm gold">Scan oldest→newest, keep the latest record per key, discard tombstones that are the final word — then atomically swap the merged segment in.</p>
+    </div>
+  </section>
+
+  <!-- 10 · CRASH RECOVERY (diagram) -->
+  <section class="slide">
+    <span class="num-badge">10</span>
+    <div class="slide-inner">
+      <span class="kicker">Durability</span>
+      <h2 class="head mt-3">Rebuild the index by <span class="gold">re-reading the log</span></h2>
+      <div class="grid md:grid-cols-5 gap-6 mt-6 items-center">
+        <div class="glass p-4 md:col-span-3" style="background:#0e1014">
+          <pre class="mermaid">
+flowchart TD
+    S["open() · scan segments oldest → newest"] --> R{"read next record"}
+    R --> C{"CRC32 valid?<br/>full record present?"}
+    C -->|yes| U["index[key] = pointer<br/>advance offset"] --> R
+    C -->|"no — torn write"| STOP["stop this segment<br/>discard the tail"]
+    STOP --> DONE["index rebuilt ✔"]
+          </pre>
+        </div>
+        <div class="md:col-span-2 flex flex-col gap-4">
+          <div class="glass glass-gold p-4">
+            <div class="gold font-semibold text-sm">The CRC is the durability boundary</div>
+            <p class="text-sm mt-1" style="color:rgba(255,255,255,.7)">A crash mid-append leaves a record whose checksum fails. We stop there — everything before is intact.</p>
+          </div>
+          <div class="glass p-4">
+            <div class="text-sm" style="color:rgba(255,255,255,.7)"><b class="cyan">Hint files</b> (documented, not built): sidecar files of metadata-only so startup skips reading big values. Fall back to a full scan if missing.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 11 · CONCURRENCY BUG (the real story) -->
+  <section class="slide">
+    <span class="num-badge">11</span>
+    <div class="slide-inner">
+      <span class="kicker">What adversarial testing caught</span>
+      <h2 class="head mt-3">The bug: a promise that wasn't <span class="rose">single-writer</span></h2>
+      <div class="grid md:grid-cols-2 gap-6 mt-5 items-center">
+        <div>
+          <div class="glass glass-rose p-4">
+            <div class="rose font-semibold text-sm">Symptom</div>
+            <p class="text-sm mt-1" style="color:rgba(255,255,255,.8)">
+              Fire many <code>put()</code>s without awaiting →
+              <code>get("player:0")</code> returned <span class="rose mono">"8value-"</span>. Two writes interleaved their appends.
+            </p>
+          </div>
+          <div class="glass p-4 mt-4">
+            <div class="text-sm" style="color:rgba(255,255,255,.75)"><code>put()</code> has multiple <code>await</code> points — <span class="mono">size()</span> → <span class="mono">append()</span> → index. With no lock, two calls read the <b>same</b> write offset and clobber each other on disk.</div>
+          </div>
+          <div class="glass glass-gold p-4 mt-4">
+            <span class="gold font-semibold">Lesson</span> · the single-writer invariant must be <em>enforced</em>, not just written in a comment.
+          </div>
+        </div>
+        <div id="bugdiff"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 12 · LIMITATIONS -->
+  <section class="slide">
+    <span class="num-badge">12</span>
+    <div class="slide-inner">
+      <span class="kicker">Honest boundaries</span>
+      <h2 class="head mt-3">What we deliberately left out</h2>
+      <div class="glass p-2 mt-6 overflow-x-auto">
+        <table class="cmp">
+          <thead><tr><th>Limitation</th><th>Why it bites</th><th>Where DDIA takes you next</th></tr></thead>
+          <tbody>
+            <tr><td>Keys must fit in RAM</td><td>Whole index in memory (~80&nbsp;MB / 1M keys)</td><td class="cyan">LSM-tree: sparse index + bloom filters</td></tr>
+            <tr><td>No range queries</td><td>Hash map is unordered — no <code>a..z</code> scan</td><td class="cyan">SSTables: sorted segments</td></tr>
+            <tr><td>No transactions</td><td>No multi-key atomic write</td><td class="cyan">WAL + 2-phase commit</td></tr>
+            <tr><td>Single writer</td><td>In-process mutex only — no cross-process lockfile</td><td class="cyan">Server process / consensus</td></tr>
+            <tr><td>No replication</td><td>Single node</td><td class="cyan">DDIA Ch. 5–9</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 13 · COMPARISON -->
+  <section class="slide">
+    <span class="num-badge">13</span>
+    <div class="slide-inner">
+      <span class="kicker">The bigger map</span>
+      <h2 class="head mt-3">Bitcask vs LSM-tree vs B-tree</h2>
+      <div class="glass p-2 mt-6 overflow-x-auto">
+        <table class="cmp">
+          <thead><tr><th></th><th class="gold">Bitcask (ours)</th><th class="cyan">LSM + SSTables</th><th class="green">B-tree</th></tr></thead>
+          <tbody>
+            <tr><td>Write</td><td>append to log</td><td>memtable → flush</td><td>update page in place</td></tr>
+            <tr><td>Read</td><td>hash → 1 seek</td><td>memtable + SSTables (+bloom)</td><td>tree traversal O(log n)</td></tr>
+            <tr><td>Index</td><td>all keys in RAM</td><td>sparse + bloom</td><td>on-disk pages</td></tr>
+            <tr><td>Range scan</td><td class="rose">✘ no</td><td class="green">✔ yes</td><td class="green">✔ yes</td></tr>
+            <tr><td>Used by</td><td>Riak</td><td>RocksDB · LevelDB · Cassandra</td><td>Postgres · InnoDB · SQLite</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="mt-5 text-sm gold">Bitcask is the simplest rung. Understand it, and LSM-trees and B-trees are just "add sorting" and "update in place."</p>
+    </div>
+  </section>
+
+  <!-- 14 · WHAT WE VERIFIED -->
+  <section class="slide">
+    <span class="num-badge">14</span>
+    <div class="slide-inner">
+      <span class="kicker">Trust, but verify</span>
+      <h2 class="head mt-3">54 tests · 26 of them adversarial</h2>
+      <div class="grid sm:grid-cols-3 gap-4 mt-7">
+        <div class="glass p-5 text-center"><div class="text-4xl font-bold gold">54</div><div class="text-sm mt-1" style="color:rgba(255,255,255,.6)">total tests, all green</div></div>
+        <div class="glass p-5 text-center"><div class="text-4xl font-bold cyan">26</div><div class="text-sm mt-1" style="color:rgba(255,255,255,.6)">adversarial probes</div></div>
+        <div class="glass p-5 text-center"><div class="text-4xl font-bold rose">1</div><div class="text-sm mt-1" style="color:rgba(255,255,255,.6)">real bug found & fixed</div></div>
+      </div>
+      <div class="grid md:grid-cols-2 gap-3 mt-6 text-sm">
+        <div class="flow-pill"><span class="green">✔</span> Compaction never resurrects stale values</div>
+        <div class="flow-pill"><span class="green">✔</span> Recovery stops cleanly at torn/corrupt records</div>
+        <div class="flow-pill"><span class="green">✔</span> Tombstones survive reopen, die in compaction</div>
+        <div class="flow-pill"><span class="green">✔</span> Model-based property test vs a reference Map</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 15 · TAKEAWAYS -->
+  <section class="slide">
+    <span class="num-badge">15</span>
+    <div class="slide-inner text-center">
+      <span class="kicker">Recap</span>
+      <h2 class="head mt-3">Five ideas worth keeping</h2>
+      <div class="grid md:grid-cols-5 gap-3 mt-8 text-left">
+        <div class="glass p-4"><div class="text-2xl">📈</div><p class="text-sm mt-2" style="color:rgba(255,255,255,.8)">Sequential I/O beats random — append.</p></div>
+        <div class="glass p-4"><div class="text-2xl">🔑</div><p class="text-sm mt-2" style="color:rgba(255,255,255,.8)">An index buys O(1) reads with memory.</p></div>
+        <div class="glass p-4"><div class="text-2xl">♻️</div><p class="text-sm mt-2" style="color:rgba(255,255,255,.8)">Compaction = GC for your log.</p></div>
+        <div class="glass p-4"><div class="text-2xl">🛡️</div><p class="text-sm mt-2" style="color:rgba(255,255,255,.8)">CRC turns a crash into a clean truncation.</p></div>
+        <div class="glass p-4"><div class="text-2xl">🔒</div><p class="text-sm mt-2" style="color:rgba(255,255,255,.8)">Invariants must be enforced, not documented.</p></div>
+      </div>
+      <div class="glass glass-gold p-5 mt-8 mx-auto" style="max-width:52rem">
+        <p style="color:rgba(255,255,255,.85)">Hand-rolling a storage engine teaches you how databases behave under the hood — knowledge you spend every time you choose, tune, or debug a real one.</p>
+      </div>
+      <p class="mt-7 text-sm" style="color:rgba(255,255,255,.4)">DDIA Ch.3 · Bitcask paper (Basho, 2010) · RocksDB · LevelDB &nbsp;|&nbsp; <span class="mono">docs/RESEARCH.md · docs/VERIFICATION.md</span></p>
+    </div>
+  </section>
+
+</div>
+
+<div class="navhint"><span><kbd>↑</kbd><kbd>↓</kbd> scroll</span><span><kbd>Space</kbd> next</span><span id="counter">01 / 15</span></div>
+
+<!-- Mermaid -->
+<script type="module">
+  import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11.15.0/dist/mermaid.esm.min.mjs";
+  mermaid.initialize({
+    startOnLoad: true,
+    securityLevel: "strict",
+    theme: "base",
+    themeVariables: {
+      background: "#0e1014",
+      primaryColor: "#15181f",
+      primaryTextColor: "#e8e8ea",
+      primaryBorderColor: "#d4af37",
+      lineColor: "#6fd0f7",
+      secondaryColor: "#141821",
+      tertiaryColor: "#141821",
+      fontFamily: "JetBrains Mono, monospace",
+      fontSize: "14px"
+    }
+  });
+</script>
+
+<!-- @pierre/diffs for the concurrency fix -->
+<script type="module">
+  import { FileDiff } from "https://esm.sh/@pierre/diffs@1.2.10?bundle";
+  const oldFile = {
+    name: "src/store.ts",
+    contents:
+`async put(key, value) {
+  const buf = encodeRecord(key, value, Date.now());
+  const size = await this.activeSegment.size();
+  if (size + buf.length > this.max) await this.rollover();
+  const offset = await this.activeSegment.append(buf);
+  this.index.set(key, entryFor(offset));
+}
+`,
+  };
+  const newFile = {
+    name: "src/store.ts",
+    contents:
+`private writeLock = Promise.resolve();
+withWriteLock(fn) {                       // in-process single writer
+  const run = this.writeLock.then(fn, fn);
+  this.writeLock = run.then(() => {}, () => {});
+  return run;
+}
+async put(key, value) {
+  return this.withWriteLock(async () => {
+    const buf = encodeRecord(key, value, Date.now());
+    const size = await this.activeSegment.size();
+    if (size + buf.length > this.max) await this.rollover();
+    const offset = await this.activeSegment.append(buf);
+    this.index.set(key, entryFor(offset));
+  });
+}
+`,
+  };
+  new FileDiff({
+    theme: { light: "github-light", dark: "github-dark" },
+    themeType: "dark",
+    overflow: "wrap",
+    diffStyle: "unified",
+  }).render({
+    containerWrapper: document.querySelector("#bugdiff"),
+    oldFile,
+    newFile,
+  });
+</script>
+
+<!-- progress rail + slide counter -->
+<script>
+  const deck = document.getElementById('deck');
+  const rail = document.getElementById('rail');
+  const counter = document.getElementById('counter');
+  const total = document.querySelectorAll('.slide').length;
+  deck.addEventListener('scroll', () => {
+    const max = deck.scrollHeight - deck.clientHeight;
+    const pct = max > 0 ? (deck.scrollTop / max) * 100 : 0;
+    rail.style.width = pct + '%';
+    const idx = Math.round(deck.scrollTop / deck.clientHeight) + 1;
+    counter.textContent = String(Math.min(idx,total)).padStart(2,'0') + ' / ' + String(total).padStart(2,'0');
+  }, { passive: true });
+  // Space / arrows advance a full slide
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space' || e.code === 'PageDown') { e.preventDefault(); deck.scrollBy({top: deck.clientHeight, behavior:'smooth'}); }
+    if (e.code === 'PageUp') { e.preventDefault(); deck.scrollBy({top: -deck.clientHeight, behavior:'smooth'}); }
+  });
+</script>
+</body>
+</html>
