@@ -16,6 +16,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { BitcaskStore } from '../src/store.js';
+import { StaleReadError } from '../src/segment.js';
 import { encodeRecord } from '../src/record.js';
 
 const TEST_DIR = './test-data-adversarial';
@@ -643,6 +644,90 @@ describe('ADVERSARIAL: Concurrent Writes (Serialization)', () => {
     const k2 = await store.get('k2');
     expect(k2).toBe('v2'); // k2 should definitely be v2
 
+    await store.close();
+  });
+
+  it('should not return bytes from a fresh active segment when rollover races a read', async () => {
+    // Deterministic reproduction of the documented "multiple readers" invariant.
+    // A lock-free read resolves the (active) segment object, then a rollover
+    // renames segment_active.dat and a later write refills the same byte offset
+    // in the fresh active file. A value-only read would then return unrelated
+    // bytes. readValueChecked must instead detect the stale location, and the
+    // full get() path must recover the correct value.
+    const store = await BitcaskStore.open(TEST_DIR, { maxSegmentSize: 80 });
+    await store.put('A', 'AAAA-value');
+
+    // Capture the entry + segment the way get() does before its awaited read.
+    const internals = store as unknown as {
+      index: { get(k: string): { fileId: string; valuePos: number; valueSize: number; timestamp: number } | undefined };
+      findSegment(fileId: string): { readValueChecked(k: string, p: number, s: number, t: number): Promise<Buffer> } | null;
+    };
+    const entry = internals.index.get('A')!;
+    const staleSegment = internals.findSegment(entry.fileId)!;
+
+    // A write that both rolls the active segment over (renaming the file 'A'
+    // lives in) and reoccupies 'A''s old offset with new bytes.
+    await store.put('filler', 'f'.repeat(64));
+
+    // The read resolved earlier now completes against the stale segment object.
+    await expect(
+      staleSegment.readValueChecked('A', entry.valuePos, entry.valueSize, entry.timestamp)
+    ).rejects.toBeInstanceOf(StaleReadError);
+
+    // The public get() path recovers by re-consulting the index.
+    expect(await store.get('A')).toBe('AAAA-value');
+    await store.close();
+  });
+
+  it('should serve lock-free reads correctly while rollover races them', async () => {
+    // The store documents "single writer, multiple readers": reads run
+    // unserialized alongside writes. A rollover renames segment_active.dat and
+    // rewrites index fileIds in place; a naive value-only read caught mid-await
+    // would hit ENOENT / a short read / bytes from the fresh active segment.
+    // Tiny segments make nearly every put roll over, widening the race window.
+    const store = await BitcaskStore.open(TEST_DIR, { maxSegmentSize: 128 });
+
+    await store.put('stable', 'stable-value-1234567890');
+
+    const reads: Promise<void>[] = [];
+    const writes: Promise<void>[] = [];
+    for (let i = 0; i < 60; i++) {
+      writes.push(store.put(`k${i}`, `value-number-${i}-padding-padding`));
+      // Fire reads of the stable key against the churning segment set.
+      reads.push(
+        store.get('stable').then(v => {
+          expect(v).toBe('stable-value-1234567890');
+        })
+      );
+    }
+
+    await Promise.all([...writes, ...reads]);
+    await store.close();
+  });
+
+  it('should serve lock-free reads correctly while compaction deletes segments', async () => {
+    // compact() unlinks the old segment files a concurrent get() may be reading.
+    // The read must not throw ENOENT — it must observe either the pre- or
+    // post-compaction location and return the correct value.
+    const store = await BitcaskStore.open(TEST_DIR, { maxSegmentSize: 128 });
+
+    // Build several closed segments carrying a live key.
+    for (let i = 0; i < 30; i++) {
+      await store.put(`k${i}`, `value-number-${i}-padding-padding`);
+    }
+    await store.put('survivor', 'survivor-value-abcdefghij');
+
+    const reads: Promise<void>[] = [];
+    for (let i = 0; i < 40; i++) {
+      reads.push(
+        store.get('survivor').then(v => {
+          expect(v).toBe('survivor-value-abcdefghij');
+        })
+      );
+    }
+
+    await Promise.all([store.compact(), ...reads]);
+    expect(await store.get('survivor')).toBe('survivor-value-abcdefghij');
     await store.close();
   });
 });

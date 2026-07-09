@@ -18,14 +18,19 @@
 
 import * as fs from 'fs/promises';
 import * as path from 'path';
-import { Segment } from './segment.js';
+import { Segment, StaleReadError } from './segment.js';
 import { MemIndex, IndexEntry } from './mem-index.js';
-import { encodeRecord, encodeTombstone, TOMBSTONE_VALUE_SIZE } from './record.js';
+import { encodeRecord, encodeTombstone, HEADER_SIZE, TOMBSTONE_VALUE_SIZE } from './record.js';
 import { rebuildIndex, getNextSegmentId } from './recovery.js';
 import { compactSegments, updateIndexAfterCompaction, deleteOldSegments } from './compactor.js';
 
 const DEFAULT_MAX_SEGMENT_SIZE = 64 * 1024 * 1024; // 64 MB (DDIA recommendation)
 const ACTIVE_SEGMENT_NAME = 'segment_active.dat';
+
+// A lock-free read can lose at most one race per in-flight write. Writes are
+// serialized, so after waiting out the current write the location is stable;
+// a small retry budget covers a write landing again during the wait.
+const MAX_READ_RETRIES = 3;
 
 export interface BitcaskOptions {
   maxSegmentSize?: number; // Max segment size in bytes (default: 64 MB)
@@ -51,8 +56,11 @@ export class BitcaskStore {
    * index); if two ran concurrently their appends would interleave and corrupt
    * the log. We enforce the single-writer invariant in-process by chaining
    * every write onto this promise, so writes run strictly one-at-a-time.
-   * Reads (get/keys) are NOT serialized — they only touch immutable data or the
-   * in-memory index and are safe to run concurrently.
+   * Reads (get/keys) are NOT serialized and run concurrently with writes.
+   * keys() is a pure in-memory lookup. get() reads from a file a concurrent
+   * rollover/compaction may rename, delete, or overwrite mid-flight, so it uses
+   * a checked read that detects a raced location and retries from the index
+   * (see get / Segment.readValueChecked) rather than assuming files are stable.
    */
   private writeLock: Promise<void> = Promise.resolve();
 
@@ -118,6 +126,8 @@ export class BitcaskStore {
     // and corrupt the append-only log (single-writer invariant, DDIA §3.1).
     return this.withWriteLock(async () => {
       const timestamp = Date.now();
+      const keySize = Buffer.byteLength(key, 'utf-8');
+      const valueSize = Buffer.byteLength(value, 'utf-8');
       const recordBuffer = encodeRecord(key, value, timestamp);
 
       // Check if we need to roll over to a new segment
@@ -129,12 +139,13 @@ export class BitcaskStore {
       // Append the record and get its offset
       const offset = await this.activeSegment!.append(recordBuffer);
 
-      // Update the in-memory index
-      const valuePos = offset + 18 + Buffer.from(key, 'utf-8').length; // Skip header + key
+      // Update the in-memory index. Value bytes start after the fixed header
+      // and the key bytes (mirrors the layout in record.ts).
+      const valuePos = offset + HEADER_SIZE + keySize;
       const entry: IndexEntry = {
         fileId: this.activeSegment!.fileId,
         valuePos,
-        valueSize: Buffer.from(value, 'utf-8').length,
+        valueSize,
         timestamp
       };
       this.index.set(key, entry);
@@ -148,23 +159,47 @@ export class BitcaskStore {
   async get(key: string): Promise<string | null> {
     this.ensureOpen();
 
-    const entry = this.index.get(key);
-    if (!entry) {
-      return null; // Key not found
-    }
+    // Reads are lock-free and run concurrently with the single serialized
+    // writer (DDIA §3.1 "single writer, multiple readers"). A concurrent
+    // rollover/compaction can rename, delete, or overwrite the file this read
+    // is aimed at during its await window. readValueChecked detects such a race
+    // (StaleReadError); we then wait for the in-flight write to settle and
+    // re-consult the index, which by then reflects the record's new home. A
+    // couple of retries suffice because writes are serialized: only one can be
+    // mid-flight per read attempt.
+    for (let attempt = 0; ; attempt++) {
+      const entry = this.index.get(key);
+      if (!entry) {
+        return null; // Key not found
+      }
 
-    if (entry.valueSize === TOMBSTONE_VALUE_SIZE) {
-      return null; // Key was deleted
-    }
+      if (entry.valueSize === TOMBSTONE_VALUE_SIZE) {
+        return null; // Key was deleted
+      }
 
-    // Read the value from the segment
-    const segment = this.findSegment(entry.fileId);
-    if (!segment) {
-      throw new Error(`Segment not found: ${entry.fileId}`);
-    }
+      // Snapshot the location so a concurrent in-place index mutation (rollover
+      // rewrites entry.fileId) cannot change the segment out from under us
+      // after we pick it.
+      const { fileId, valuePos, valueSize, timestamp } = entry;
+      const segment = this.findSegment(fileId);
+      if (segment) {
+        try {
+          const valueBuffer = await segment.readValueChecked(key, valuePos, valueSize, timestamp);
+          return valueBuffer.toString('utf-8');
+        } catch (error) {
+          if (!(error instanceof StaleReadError) || attempt >= MAX_READ_RETRIES) {
+            throw error;
+          }
+        }
+      } else if (attempt >= MAX_READ_RETRIES) {
+        throw new Error(`Segment not found: ${fileId}`);
+      }
 
-    const valueBuffer = await segment.readValue(entry.valuePos, entry.valueSize);
-    return valueBuffer.toString('utf-8');
+      // A write moved/removed our target (or the segment we resolved lags the
+      // index). Wait for the current write chain to settle so the index and
+      // files agree, then retry from a fresh index lookup.
+      await this.writeLock;
+    }
   }
 
   /**

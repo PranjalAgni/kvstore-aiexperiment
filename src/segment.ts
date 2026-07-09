@@ -17,8 +17,23 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { decodeRecordHeader, HEADER_SIZE, validateCRC, TOMBSTONE_VALUE_SIZE } from './record.js';
 
+const ENOENT = 'ENOENT';
+
 export interface ScanCallback {
   (key: string, timestamp: number, valuePos: number, valueSize: number): void;
+}
+
+/**
+ * Raised when a lock-free read observes a location that no longer holds the
+ * expected record (file renamed/deleted/overwritten by a concurrent rollover or
+ * compaction). Signals the caller to re-consult the index and retry rather than
+ * returning corrupt bytes or throwing an opaque IO error.
+ */
+export class StaleReadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'StaleReadError';
+  }
 }
 
 /**
@@ -96,6 +111,82 @@ export class Segment {
     }
 
     return buffer;
+  }
+
+  /**
+   * Read and validate the full record that the index says lives here.
+   *
+   * Lock-free reads (BitcaskStore.get) run concurrently with the serialized
+   * writer, which may rename this file (rollover), delete it (compaction), or
+   * overwrite this offset with unrelated bytes (a fresh active segment grown
+   * past `valuePos`) in the window between capturing the index entry and doing
+   * the read. Reading only the value bytes cannot tell a genuine hit from those
+   * races, so we read the whole record and verify it: CRC must pass and the
+   * decoded key/valueSize/timestamp must match what the index promised. Any
+   * mismatch (or a missing/short file) means the location was superseded — we
+   * raise StaleReadError so the caller can re-consult the index and retry.
+   */
+  async readValueChecked(
+    key: string,
+    valuePos: number,
+    valueSize: number,
+    timestamp: number
+  ): Promise<Buffer> {
+    if (valueSize < 0) {
+      throw new Error(`Cannot read negative size: ${valueSize}`);
+    }
+
+    const keySize = Buffer.byteLength(key, 'utf-8');
+    const recordStart = valuePos - HEADER_SIZE - keySize;
+    if (recordStart < 0) {
+      throw new StaleReadError(`Invalid record start ${recordStart} for key "${key}"`);
+    }
+
+    const recordSize = HEADER_SIZE + keySize + valueSize;
+    const buffer = Buffer.allocUnsafe(recordSize);
+
+    let fileHandle: fs.FileHandle;
+    try {
+      fileHandle = await fs.open(this.filePath, 'r');
+    } catch (error: any) {
+      if (error?.code === ENOENT) {
+        // File was renamed/deleted by a concurrent rollover or compaction.
+        throw new StaleReadError(`Segment ${this.fileId} disappeared while reading key "${key}"`);
+      }
+      throw error;
+    }
+
+    let result;
+    try {
+      result = await fileHandle.read(buffer, 0, recordSize, recordStart);
+    } finally {
+      await fileHandle.close();
+    }
+
+    if (result.bytesRead !== recordSize) {
+      // The file no longer extends this far — it was truncated/replaced.
+      throw new StaleReadError(
+        `Short read for key "${key}": expected ${recordSize} bytes, got ${result.bytesRead}`
+      );
+    }
+
+    // CRC + identity check: confirm these bytes are exactly the record the
+    // index pointed at, not unrelated bytes written after a rename/rollover.
+    if (!validateCRC(buffer, 0)) {
+      throw new StaleReadError(`CRC mismatch for key "${key}" — location was overwritten`);
+    }
+
+    const header = decodeRecordHeader(buffer, 0);
+    if (
+      header.keySize !== keySize ||
+      header.valueSize !== valueSize ||
+      header.timestamp !== timestamp ||
+      buffer.toString('utf-8', HEADER_SIZE, HEADER_SIZE + keySize) !== key
+    ) {
+      throw new StaleReadError(`Record at location does not match index entry for key "${key}"`);
+    }
+
+    return buffer.subarray(HEADER_SIZE + keySize, HEADER_SIZE + keySize + valueSize);
   }
 
   /**
